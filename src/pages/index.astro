@@ -3,12 +3,26 @@ import Layout from '../layouts/Layout.astro';
 import Send from '../components/Send.vue';
 
 const shots = [
-  { src: '/screenshots/send-qr.png', w: 520, alt: 'Send page showing a looping QR code for boarding-pass.pdf', caption: 'Pick a file: it loops as QR codes.' },
-  { src: '/screenshots/scan-progress.png', w: 390, alt: 'Phone scanning, 63 of 67 chunks, with a missing-chunk word code', caption: 'The phone scans. Near the end it shows a word code.' },
-  { src: '/screenshots/scan-received.png', w: 390, alt: 'Phone showing the received file with checksum OK', caption: 'Done: checksum checked, saved automatically.' },
-  { src: '/screenshots/send-twoway.png', w: 520, alt: 'Send page in two-way mode: phone has 62 of 67', caption: 'Two-way: the page hears what the phone has…' },
-  { src: '/screenshots/scan-twoway.png', w: 390, alt: 'Phone in two-way mode, sending acks', caption: '…because the phone beeps it back.' },
-  { src: '/screenshots/scan-sound.png', w: 390, alt: 'Phone listening to a file sent as sound', caption: 'Sound: tiny files, no camera needed.' },
+  {
+    src: '/screenshots/send-qr.png',
+    w: 520,
+    alt: 'Send page showing a looping QR code for boarding-pass.pdf',
+    title: 'On the computer: the file becomes QR codes',
+    body: [
+      'Choose a file and this page splits it into chunks and loops them as QR codes, about 8 a second. Nothing is uploaded: the file never leaves the page.',
+      'Switch between QR codes, Sound and Two-way, slow the loop down if the phone misses frames, or make the code smaller.',
+    ],
+  },
+  {
+    src: '/screenshots/scan-progress.png',
+    w: 390,
+    alt: 'Phone scanning, 63 of 67 chunks, with a missing-chunk word code',
+    title: 'On the phone: scan, check, save',
+    body: [
+      'Open /scan, point the camera at the screen, and watch the chunks fill in, in any order. Missed ones come round again on the next loop.',
+      'Near the end it shows the last few missing chunks as words, like maple-arrow-brick: type them on the computer and it sends only those. When the last chunk lands, the SHA-256 checksum is checked and the file saves itself.',
+    ],
+  },
 ];
 const modes = [
   { name: 'QR codes', speed: '5–10 KB/s', body: 'The page loops the file as QR codes. The phone reads them with its camera, in any order; missed ones come round again.' },
@@ -54,20 +68,23 @@ const modes = [
     </section>
 
     <section class="space-y-4">
-      <h2 class="text-xl font-semibold text-zinc-100">Screenshots</h2>
-      <div class="-mx-4 flex snap-x gap-4 overflow-x-auto px-4 pb-2">
+      <h2 class="text-xl font-semibold text-zinc-100">What it looks like</h2>
+      <div class="space-y-8">
         {shots.map((s) => (
-          <figure class="shrink-0 snap-start">
+          <div class="grid grid-cols-[minmax(0,2fr)_minmax(0,3fr)] items-center gap-4 sm:gap-8">
             <img
               src={s.src}
               alt={s.alt}
               width={s.w}
               height={700}
               loading="lazy"
-              class="h-96 w-auto rounded-xl border border-zinc-800"
+              class="h-auto max-h-[28rem] w-auto max-w-full justify-self-center rounded-xl border border-zinc-800"
             />
-            <figcaption class="mt-2 max-w-56 text-sm text-zinc-400">{s.caption}</figcaption>
-          </figure>
+            <div class="space-y-2">
+              <h3 class="font-medium text-zinc-100">{s.title}</h3>
+              {s.body.map((p) => <p class="text-sm text-zinc-400">{p}</p>)}
+            </div>
+          </div>
         ))}
       </div>
     </section>
@@ -103,5 +120,11 @@ const modes = [
         </p>
       </div>
     </section>
+
+    <p class="text-sm text-zinc-500">
+      eyesoar is open source:{' '}
+      <a href="https://github.com/SharkJets/eyesoar" class="text-zinc-300 underline hover:text-white" rel="noopener">github.com/SharkJets/eyesoar</a>.
+      The README explains the frame format, the acks and the word codes.
+    </p>
   </div>
 </Layout>

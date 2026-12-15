@@ -22,10 +22,35 @@ let timer: ReturnType<typeof setInterval> | undefined;
 
 async function pick(e: Event) {
   const f = (e.target as HTMLInputElement).files?.[0];
-  if (!f) return;
+  if (f) await load(f);
+}
+
+async function load(f: File) {
   bytes.value = new Uint8Array(await f.arrayBuffer());
   file.value = f;
 }
+
+// Drag and drop: the whole page is the drop target, so a near miss doesn't make the browser open the file instead.
+// Only while no file is being sent; dropping during a transfer is ignored.
+const dragging = ref(false);
+const onDragOver = (e: DragEvent) => {
+  if (!e.dataTransfer?.types.includes('Files')) return;
+  e.preventDefault();
+  dragging.value = !file.value;
+};
+const onDragLeave = (e: DragEvent) => {
+  if (!e.relatedTarget) dragging.value = false; // left the window, not just moved between elements
+};
+const onDrop = (e: DragEvent) => {
+  if (!e.dataTransfer?.types.includes('Files')) return;
+  e.preventDefault();
+  dragging.value = false;
+  const f = e.dataTransfer.files[0];
+  if (f && !file.value) load(f);
+};
+addEventListener('dragover', onDragOver);
+addEventListener('dragleave', onDragLeave);
+addEventListener('drop', onDrop);
 
 function clear() {
   stopSound();
@@ -171,6 +196,9 @@ function stopListening() {
 }
 
 onUnmounted(() => {
+  removeEventListener('dragover', onDragOver);
+  removeEventListener('dragleave', onDragLeave);
+  removeEventListener('drop', onDrop);
   clearInterval(timer);
   stopSound();
   stopListening();
@@ -192,9 +220,10 @@ const tab = (on: boolean) => `rounded-md px-3 py-1.5 ${on ? 'bg-zinc-200 text-zi
       and point its camera at the screen, or let it listen.
     </p>
     <label
-      class="flex cursor-pointer flex-col items-center justify-center gap-2 rounded-xl border-2 border-dashed border-zinc-700 p-12 text-zinc-400 hover:border-zinc-500 hover:text-zinc-200"
+      class="flex cursor-pointer flex-col items-center justify-center gap-2 rounded-xl border-2 border-dashed p-12 text-zinc-400 hover:border-zinc-500 hover:text-zinc-200"
+      :class="dragging ? 'border-emerald-400 bg-emerald-950/40 text-emerald-200' : 'border-zinc-700'"
     >
-      <span class="text-lg">Choose a file</span>
+      <span class="text-lg">{{ dragging ? 'Drop it here' : 'Choose a file or drop it here' }}</span>
       <span class="text-center text-sm">QR: best under a few hundred KB (5–10 KB/s) · Sound: tiny files only (~9 B/s)</span>
       <input type="file" class="sr-only" @change="pick" />
     </label>

@@ -108,7 +108,7 @@ plain chunks.
 Measured in Chrome with the scan page reading the send page through a fake camera (both on one machine, so they share a
 CPU), 600 KB of random data, four codes on screen:
 
-- 8 fps (the default): 24.9 KB/s; 14.9 KB/s with 40% of frames lost
+- 8 fps: 24.9 KB/s; 14.9 KB/s with 40% of frames lost
 - 12 fps: 37.3 KB/s
 - 20 fps: 57.6 KB/s; 35.7 KB/s with 40% of frames lost (decoder pool)
 - Standard preset (2×2, 12 fps): 30.2 KB/s

@@ -19,7 +19,7 @@ let order: number[] = []; // plain chunks in sending order (encode: interleaved 
 let fileId = '';
 const index = ref(-1); // last frame planned; n and up are mixed (fountain) frames
 const shown = ref(-1); // last frame on screen
-const fps = ref(8); // updates a second wanted; the screen's refresh rate decides what's possible (see hold)
+const fps = ref(30); // updates a second wanted; the screen's refresh rate decides what's possible (see hold)
 const big = ref(true);
 const packed = ref<number>(); // gzipped size, when the file compresses
 // QR codes shown at once, as columns × rows (the scanner reads every code in a camera frame).

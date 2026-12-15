@@ -85,7 +85,7 @@ Recovery overhead stays at ~20 frames whatever the loss. Receiver CPU is the iss
 
 ## Current QR baseline
 
-The sender defaults to 8 display updates per second with one code or a 2×2 grid. After the first pass, mixed frames help recover missed chunks.
+The sender defaults to 30 display updates per second (8 before 2026-12-15) with one code or a 2×2 grid. After the first pass, mixed frames help recover missed chunks.
 
 | Configuration | Ideal payload rate | Time for 1 MB |
 | --- | ---: | ---: |

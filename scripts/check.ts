@@ -30,6 +30,47 @@ for (const chunk of [CHUNK, SOUND_CHUNK]) {
 }
 
 {
+  // Fountain: miss some plain chunks (or all of them), then mixed frames fill the gaps; count how many it took.
+  const trial = async (size: number, chunk: number, keep: number, seed: number) => {
+    const bytes = randomBytes(size);
+    const { frames, extra } = await encode(bytes, 'f.bin', '', chunk);
+    const n = frames.length;
+    const r = new Receiver();
+    let rnd = seed;
+    const lucky = (p: number) => ((rnd = (rnd * 1103515245 + 12345) % 2 ** 31) / 2 ** 31) < p;
+    for (const f of frames) if (lucky(keep)) r.add(f);
+    const missing = n - r.chunks.size;
+    let mixed = 0;
+    for (let i = n; !r.done; i++) {
+      assert.ok(i < n * 20 + 50, `stuck: n ${n}, missing ${missing}, rank ${r.rank}`);
+      if (!lucky(Math.max(keep, 0.7))) continue; // the camera misses mixed frames too
+      r.add(extra(i));
+      mixed++;
+    }
+    const out = new Uint8Array(await (await r.file()).arrayBuffer());
+    assert.deepEqual(out, new Uint8Array(bytes), `fountain round trip: size ${size}, keep ${keep}`);
+    return { n, missing, mixed };
+  };
+  const worst: string[] = [];
+  for (const [size, chunk, keep] of [[1200, CHUNK, 0.5], [40_000, CHUNK, 0.7], [40_000, CHUNK, 0.95], [40_000, CHUNK, 0], [3000, SOUND_CHUNK, 0.6]] as const) {
+    let extraSum = 0, missSum = 0, n = 0;
+    for (let seed = 1; seed <= 20; seed++) {
+      const t = await trial(size, chunk, keep, seed);
+      extraSum += t.mixed - t.missing;
+      missSum += t.missing;
+      n = t.n;
+    }
+    worst.push(`n ${n} keep ${keep}: ${(missSum / 20).toFixed(1)} missed, ${(extraSum / 20).toFixed(1)} extra mixed frames caught`);
+  }
+  console.log('fountain ok:\n  ' + worst.join('\n  '));
+
+  // Big file, nothing but mixed frames (a phone that started late): decoding must stay quick.
+  const t0 = performance.now();
+  const big = await trial(600_000, CHUNK, 0, 7);
+  console.log(`fountain big: ${big.n} chunks from ${big.mixed} mixed frames, ${((performance.now() - t0) / 1000).toFixed(1)} s`);
+}
+
+{
   // Compression: text gets gzipped and comes back identical; random bytes are sent as they are.
   const text = new TextEncoder().encode('the quick brown fox jumps over the lazy dog\n'.repeat(400));
   const zipped = await encode(text, 'fox.txt', 'text/plain');

@@ -190,7 +190,8 @@ function reset() {
 const canShare = computed(() => !!result.value && navigator.canShare?.({ files: [result.value.file] }));
 const share = () => navigator.share({ files: [result.value!.file] }).catch(() => {});
 
-const got = computed(() => (tick.value, rx.value.chunks.size));
+// chunks known plus mixed frames held: those solve into chunks, all at once near the end
+const got = computed(() => (tick.value, rx.value.rank));
 const total = computed(() => (tick.value, rx.value.n));
 const cells = computed(() => (tick.value, Array.from({ length: rx.value.n }, (_, k) => rx.value.chunks.has(k))));
 // A few chunks left: show them as words to type into the sender, so it loops only those.
@@ -199,11 +200,21 @@ const kb = (n: number) => (n < 1024 ? `${Math.round(n)} B` : (n / 1024).toFixed(
 const rate = (n: number) => (n < 1024 ? `${Math.round(n)} B/s` : `${kb(n)}/s`);
 const tab = (on: boolean) => `rounded-md px-3 py-1.5 ${on ? 'bg-zinc-200 text-zinc-900' : 'bg-zinc-800 hover:bg-zinc-700'}`;
 // file bytes received: stream bytes minus the leading meta header once we know its size
-const bytes = computed(() => (tick.value, rx.value.meta, Math.max(0, [...rx.value.chunks.values()].reduce((s, c) => s + c.length, 0) - rx.value.headLen)));
+const bytes = computed(() => (tick.value, rx.value.meta, Math.max(0, rx.value.received - rx.value.headLen)));
 // Recomputed on every decoder pass (looks), so the rate drops while no new chunks arrive.
 const speed = computed(() => {
   const s = (looks.value, (performance.now() - startedAt) / 1000);
   return startedAt && s > 0.5 ? bytes.value / s : 0;
+});
+// Time left at the average speed so far. Bytes still to come are counted against the zipped size when the file is
+// zipped, since that's what travels. Shown once the speed has had a couple of seconds to settle.
+const eta = computed(() => {
+  const m = rx.value.meta;
+  const left = (m ? (m.z ?? m.size) : rx.value.approxSize) - bytes.value;
+  const s = (performance.now() - startedAt) / 1000;
+  if (!speed.value || s < 2 || left <= 0) return '';
+  const t = left / speed.value;
+  return t < 60 ? `~${Math.max(1, Math.round(t))} s left` : t < 5400 ? `~${Math.round(t / 60)} min left` : `~${(t / 3600).toFixed(1)} h left`;
 });
 
 // Chunk grid fills the space left under the progress bar: pick columns so n square-ish cells fit its box.
@@ -305,7 +316,7 @@ onUnmounted(() => {
               >{{ kb(bytes) }} / {{ rx.meta ? kb(rx.meta.z ?? rx.meta.size) : '~' + kb(rx.approxSize) }}
               <template v-if="rx.meta?.z">zipped ({{ kb(rx.meta.size) }} file)</template></span
             >
-            <span>{{ got }} / {{ total }} chunks · {{ rate(speed) }}</span>
+            <span>{{ got }} / {{ total }} chunks · {{ rate(speed) }}<template v-if="eta"> · {{ eta }}</template></span>
           </div>
         </div>
         <div class="h-2 overflow-hidden rounded bg-zinc-800">

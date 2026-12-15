@@ -14,7 +14,8 @@ const bytes = shallowRef<Uint8Array>(new Uint8Array());
 // qr: loop QR codes · sound: play bursts · duplex: loop QR codes, hear the phone's beeped acks, skip what it has
 const mode = ref<'qr' | 'sound' | 'duplex'>('qr');
 const frames = ref<string[]>([]);
-const index = ref(0);
+let extra: (i: number) => string = () => '';
+const index = ref(-1); // last frame sent; n and up are mixed (fountain) frames
 const fps = ref(8);
 const big = ref(true);
 const packed = ref<number>(); // gzipped size, when the file compresses
@@ -87,11 +88,12 @@ watch([file, mode], async () => {
   stopSound();
   stopListening();
   acked.value = new Set();
-  index.value = 0;
+  index.value = -1;
   const e = file.value
     ? await encode(bytes.value, file.value.name, file.value.type, mode.value === 'sound' ? SOUND_CHUNK : CHUNK)
     : { frames: [] };
   frames.value = e.frames;
+  extra = 'extra' in e ? e.extra : () => '';
   packed.value = e.packed;
 });
 
@@ -106,6 +108,21 @@ function qrSize() {
   return Math.max(160, Math.floor(big.value ? fit : fit * 0.6));
 }
 
+// What to send next. One pass of the plain chunks, then endless mixed frames: each fills a gap on the phone,
+// whichever chunks it missed. Once the phone has said what it has (Two-way acks, or a typed code), just the chunks
+// it's missing, in a loop.
+function next(): number {
+  const n = frames.value.length;
+  if (acked.value.size && acked.value.size < n) {
+    do index.value = (index.value + 1) % n;
+    while (acked.value.has(index.value));
+  } else index.value = n < 2 ? 0 : index.value + 1;
+  return index.value;
+}
+const frameLabel = (what: string) =>
+  index.value < frames.value.length ? `${what} ${index.value + 1} / ${frames.value.length}` : `Mixed ${what.toLowerCase()} ${index.value - frames.value.length + 1}`;
+const frameText = (i: number) => (i < frames.value.length ? frames.value[i] : extra(i));
+
 const cell = document.createElement('canvas');
 const GAP = 16; // white space between grid codes, on top of each code's own 2-module margin
 
@@ -113,16 +130,12 @@ function draw() {
   const n = frames.value.length;
   const c = canvas.value;
   if (!c || !n || allAcked.value) return;
-  // the next frames the phone hasn't acked (in qr mode nothing is acked, so these are just the next ones), no repeats
-  const shown: number[] = [];
-  const want = Math.min(codes.value, n - acked.value.size);
-  while (shown.length < want) {
-    index.value = (index.value + 1) % n;
-    if (!acked.value.has(index.value) && !shown.includes(index.value)) shown.push(index.value);
-  }
+  // the next few frames (no repeats: fewer when fewer chunks are left to send)
+  const want = Math.min(codes.value, acked.value.size ? n - acked.value.size : n < 2 ? 1 : codes.value);
+  const shown = Array.from({ length: want }, next);
   const size = qrSize();
   if (codes.value === 1) {
-    QRCode.toCanvas(c, frames.value[shown[0]], { errorCorrectionLevel: 'L', margin: 2, width: size });
+    QRCode.toCanvas(c, frameText(shown[0]), { errorCorrectionLevel: 'L', margin: 2, width: size });
     return;
   }
   const w = Math.floor((size - GAP) / 2);
@@ -132,7 +145,7 @@ function draw() {
   g.fillStyle = '#fff';
   g.fillRect(0, 0, size, size);
   shown.forEach((k, i) => {
-    QRCode.toCanvas(cell, frames.value[k], { errorCorrectionLevel: 'L', margin: 2, width: w });
+    QRCode.toCanvas(cell, frameText(k), { errorCorrectionLevel: 'L', margin: 2, width: w });
     g.drawImage(cell, (i % 2) * (w + GAP), Math.floor(i / 2) * (w + GAP), w, w);
   });
 }
@@ -157,17 +170,12 @@ async function playSound() {
   const me = ++run;
   const tx = await soundTx(actx.sampleRate);
   while (playing.value && me === run && frames.value.length) {
-    const wave = tx(frames.value[index.value]);
+    const wave = tx(frameText(next()));
     burstSec.value ||= wave.length / actx.sampleRate;
     const burst = playWave(actx, wave);
     src = burst.src;
     await burst.done;
     await new Promise((r) => setTimeout(r, GAP_MS));
-    if (playing.value && me === run) {
-      // next burst the phone hasn't got (all of them, unless a code or ack said otherwise)
-      do index.value = (index.value + 1) % frames.value.length;
-      while (acked.value.has(index.value) && acked.value.size < frames.value.length);
-    }
   }
 }
 
@@ -225,7 +233,7 @@ function applyCode() {
   }
   codeError.value = '';
   acked.value = new Set(frames.value.map((_, k) => k).filter((k) => !missing.includes(k)));
-  index.value = missing[0];
+  index.value = (missing[0] ?? 0) - 1;
   typedCode.value = '';
 }
 const remaining = computed(() => frames.value.length - acked.value.size);
@@ -289,7 +297,7 @@ const tab = (on: boolean) => `rounded-md px-3 py-1.5 ${on ? 'bg-zinc-200 text-zi
         <span class="min-w-0 truncate text-zinc-200">{{ file.name }}</span>
         <span
           >{{ kb(file.size) }}<template v-if="packed"> (zipped to {{ kb(packed) }})</template> · {{ frames.length }} frames ·
-          ~{{ duration(loopSec()) }} per loop</span
+          ~{{ duration(loopSec()) }} a pass</span
         >
       </div>
       <p v-if="mode === 'qr' && file.size > WARN_BYTES" class="mt-2 text-amber-400">
@@ -335,7 +343,7 @@ const tab = (on: boolean) => `rounded-md px-3 py-1.5 ${on ? 'bg-zinc-200 text-zi
         Sending only the {{ remaining }} chunk{{ remaining === 1 ? '' : 's' }} the phone is missing
       </p>
       <div class="flex w-full flex-wrap items-center justify-center gap-4 text-sm text-zinc-400">
-        <span>Frame {{ index + 1 }} / {{ frames.length }}</span>
+        <span>{{ frameLabel('Frame') }}</span>
         <button
           v-if="frames.length > 1"
           class="rounded-md bg-zinc-800 px-3 py-1.5 hover:bg-zinc-700"
@@ -359,7 +367,7 @@ const tab = (on: boolean) => `rounded-md px-3 py-1.5 ${on ? 'bg-zinc-200 text-zi
     <template v-else>
       <div class="flex aspect-square w-full max-w-64 flex-col items-center justify-center gap-2 rounded-xl bg-zinc-900">
         <div class="text-5xl" :class="{ 'animate-pulse': playing }">{{ playing ? '🔊' : '🔈' }}</div>
-        <div class="text-sm text-zinc-400">Burst {{ index + 1 }} / {{ frames.length }}</div>
+        <div class="text-sm text-zinc-400">{{ frameLabel('Burst') }}</div>
       </div>
       <p class="text-center text-sm text-zinc-400">
         Turn the volume up and keep the phone close to the speaker. Scan → Microphone on the phone.

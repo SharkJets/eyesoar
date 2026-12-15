@@ -21,12 +21,12 @@ SHA-256 checksum and saves it.
 - **Three transfer modes**
   - **QR codes** (5–20 KB/s): the sender loops the file as QR codes, four at a time in a 2×2 grid on screens at least
     700 px tall and wide (one big code on smaller ones, or with the "1 code at a time" button for older phones); the phone
-    reads every code in view, in any order, and anything it
-    misses comes round again on the next loop.
+    reads every code in view, in any order. After one pass it sends mixed frames (below), so whatever the phone missed,
+    it needs only about as many more frames as it missed.
   - **Sound** (~9 B/s): the sender plays the file as short beeps ([ggwave](https://github.com/ggerganov/ggwave)) and the
     phone listens. Slow, so for notes, links and passwords, but it needs no camera.
-  - **Two-way**: QR codes one way, beeps the other. The phone beeps back which chunks it already has and the sender stops
-    showing them, so the long tail at the end of a transfer goes away.
+  - **Two-way**: QR codes one way, beeps the other. The phone beeps back which chunks it already has and the sender
+    sends only the rest. Mostly a fallback now that mixed frames fix the end of a transfer on their own.
 - **Compression**: text, documents and anything else that shrinks by at least 10% is gzipped in the browser before
   sending (a 83 KB CSV went as 28 KB). Photos, video and zips are sent as they are.
 - **Word codes**: when 8 or fewer chunks are missing, the phone shows them as words, like `coyote-blue-angus`. Type the
@@ -67,6 +67,24 @@ ES1|<file id>|<chunk index>|<chunk count>|<base64 chunk>
 The file id is the first 8 hex characters of the file's SHA-256. The receiver ignores frames from other files, duplicates,
 and anything malformed, and keeps chunks in a map until it has them all. A QR data frame is a version 20 code at error
 correction level L.
+
+### Mixed frames (fountain code)
+
+The sender shows each chunk once, then switches to endless *mixed* frames, numbered `n`, `n+1`, …: each is the XOR of
+a random set of chunks, 1 to 256 of them. Which chunks is decided by a seeded random generator (`mixOf` in
+[`src/lib/frames.ts`](src/lib/frames.ts)) from the file id and the frame number, so the frame only carries its number
+and the receiver knows the mix.
+
+The receiver keeps mixed frames it can't solve yet in a reduced (echelon) form over GF(2) and solves them as chunks
+arrive, so nearly every mixed frame fills a gap whichever chunks were missed. In `pnpm check`, a receiver needs about
+2 frames more than it missed, even one that saw none of the plain chunks. Rebuilding a 600 KB file from mixed frames
+alone takes under a second. The mix size varies at random because a fixed even size can never isolate a single chunk.
+
+Measured in the browser with 40% of frames lost, a 39 KB file arrived in 14 s with one code on screen (it needed 5
+loops, about 40 s, before), and in 2.7 s with four codes.
+
+Typed word codes and two-way acks still work: once the sender knows what the phone is missing, it loops just those
+plain chunks.
 
 ### Acks (two-way mode)
 
@@ -113,7 +131,7 @@ Requires Node 24+ and pnpm 10.
 ```sh
 pnpm install
 pnpm dev        # https://localhost:4321 and https://<your-ip>:4321 (self-signed, so phones can use the camera)
-pnpm check      # round-trip tests: frame codec, acks, word codes, and a sound loopback through ggwave
+pnpm check      # round-trip tests: frame codec, mixed frames, acks, word codes, and a sound loopback through ggwave
 pnpm build      # static site in dist/, plus dist/sw.js
 pnpm preview
 ```

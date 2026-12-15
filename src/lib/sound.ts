@@ -31,6 +31,54 @@ export async function soundTx(sampleRate: number) {
   };
 }
 
+/** Play one burst. `done` resolves when it ends; `src.stop()` cuts it short. */
+export function playWave(ctx: AudioContext, wave: Float32Array) {
+  const buf = ctx.createBuffer(1, wave.length, ctx.sampleRate);
+  buf.copyToChannel(wave, 0);
+  const src = ctx.createBufferSource();
+  src.buffer = buf;
+  src.connect(ctx.destination);
+  const done = new Promise<void>((r) => (src.onended = () => r()));
+  src.start();
+  return { src, done };
+}
+
+/**
+ * Listen on the mic and call onText for every decoded burst. Returns a function that stops listening.
+ * Call it from a click: the AudioContext is created before the first await, as browsers require.
+ */
+export async function listen(onText: (text: string) => void, onLevel?: (rms: number) => void) {
+  const ctx = new AudioContext();
+  let stream: MediaStream | undefined;
+  try {
+    // Raw audio: echo cancellation and noise suppression would eat the tones.
+    stream = await navigator.mediaDevices.getUserMedia({
+      audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false },
+      video: false,
+    });
+    const hear = await soundRx(ctx.sampleRate);
+    const proc = ctx.createScriptProcessor(1024, 1, 1); // ponytail: deprecated but universal; AudioWorklet if it ever goes
+    proc.onaudioprocess = (e) => {
+      const samples = e.inputBuffer.getChannelData(0);
+      onLevel?.(Math.sqrt(samples.reduce((s, x) => s + x * x, 0) / samples.length));
+      const text = hear(samples);
+      if (text) onText(text);
+    };
+    ctx.createMediaStreamSource(stream).connect(proc);
+    proc.connect(ctx.destination); // a ScriptProcessor only runs while connected to the output
+    await ctx.resume();
+    return () => {
+      proc.onaudioprocess = null;
+      stream!.getTracks().forEach((t) => t.stop());
+      ctx.close();
+    };
+  } catch (e) {
+    stream?.getTracks().forEach((t) => t.stop());
+    ctx.close();
+    throw e;
+  }
+}
+
 /** Returns a feeder: give it mic samples, it returns a decoded frame when a burst completes. */
 export async function soundRx(sampleRate: number) {
   const { g, inst } = await setup(sampleRate);

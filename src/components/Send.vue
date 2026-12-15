@@ -1,8 +1,9 @@
 <script setup lang="ts">
-import { ref, shallowRef, watch, onUnmounted } from 'vue';
+import { ref, shallowRef, computed, watch, onUnmounted } from 'vue';
 import QRCode from 'qrcode';
-import { encode, CHUNK } from '../lib/frames.ts';
-import { soundTx, SOUND_CHUNK } from '../lib/sound.ts';
+import { encode, readAck, CHUNK } from '../lib/frames.ts';
+import { soundTx, playWave, listen, SOUND_CHUNK } from '../lib/sound.ts';
+import { readCode } from '../lib/words.ts';
 
 const WARN_BYTES = 1024 * 1024;
 const SOUND_WARN_BYTES = 4 * 1024; // ~9 B/s: 4 KB is already several minutes
@@ -10,7 +11,8 @@ const GAP_MS = 300; // silence between sound bursts
 
 const file = ref<File | null>(null);
 const bytes = shallowRef<Uint8Array>(new Uint8Array());
-const mode = ref<'qr' | 'sound'>('qr');
+// qr: loop QR codes · sound: play bursts · duplex: loop QR codes, hear the phone's beeped acks, skip what it has
+const mode = ref<'qr' | 'sound' | 'duplex'>('qr');
 const frames = ref<string[]>([]);
 const index = ref(0);
 const fps = ref(8);
@@ -27,15 +29,24 @@ async function pick(e: Event) {
 
 function clear() {
   stopSound();
+  stopListening();
   file.value = null;
 }
+
+// The home page's "how it works" section (index.astro) steps aside while a file is being sent.
+watch(file, (f) => {
+  const about = document.getElementById('about');
+  if (about) about.hidden = !!f;
+});
 
 // Re-split the file whenever it or the mode changes: QR frames carry 600-byte chunks, sound bursts 84.
 watch([file, mode], async () => {
   stopSound();
+  stopListening();
+  acked.value = new Set();
   index.value = 0;
   frames.value = file.value
-    ? await encode(bytes.value, file.value.name, file.value.type, mode.value === 'qr' ? CHUNK : SOUND_CHUNK)
+    ? await encode(bytes.value, file.value.name, file.value.type, mode.value === 'sound' ? SOUND_CHUNK : CHUNK)
     : [];
 });
 
@@ -43,19 +54,25 @@ watch([file, mode], async () => {
 
 // Fit the QR code in the viewport: page padding on the sides, header + info + controls above and below.
 function qrSize() {
-  const fit = Math.min(document.documentElement.clientWidth - 32, innerHeight - 280, 720);
+  // everything that isn't the QR code: header, page padding, and the section around the canvas (measured, since controls wrap)
+  const c = canvas.value!;
+  const others = (document.querySelector('header')?.offsetHeight ?? 0) + 32 + (c.closest('section')!.offsetHeight - c.offsetHeight);
+  const fit = Math.min(document.documentElement.clientWidth - 32, innerHeight - others - 8, 720);
   return Math.max(160, Math.floor(big.value ? fit : fit * 0.6));
 }
 
 function draw() {
-  if (!canvas.value || !frames.value.length) return;
-  index.value = (index.value + 1) % frames.value.length;
+  const n = frames.value.length;
+  if (!canvas.value || !n || allAcked.value) return;
+  // next frame the phone hasn't acked (in qr mode nothing is acked, so this is just the next frame)
+  do index.value = (index.value + 1) % n;
+  while (acked.value.has(index.value));
   QRCode.toCanvas(canvas.value, frames.value[index.value], { errorCorrectionLevel: 'L', margin: 2, width: qrSize() });
 }
 
 watch([frames, fps, big, mode], () => {
   clearInterval(timer);
-  if (frames.value.length && mode.value === 'qr') timer = setInterval(draw, 1000 / fps.value);
+  if (frames.value.length && mode.value !== 'sound') timer = setInterval(draw, 1000 / fps.value);
 });
 
 // --- Sound loop ---
@@ -74,18 +91,16 @@ async function playSound() {
   const tx = await soundTx(actx.sampleRate);
   while (playing.value && me === run && frames.value.length) {
     const wave = tx(frames.value[index.value]);
-    const buf = actx.createBuffer(1, wave.length, actx.sampleRate);
-    buf.copyToChannel(wave, 0);
     burstSec.value ||= wave.length / actx.sampleRate;
-    src = actx.createBufferSource();
-    src.buffer = buf;
-    src.connect(actx.destination);
-    await new Promise((done) => {
-      src!.onended = done;
-      src!.start();
-    });
+    const burst = playWave(actx, wave);
+    src = burst.src;
+    await burst.done;
     await new Promise((r) => setTimeout(r, GAP_MS));
-    if (playing.value && me === run) index.value = (index.value + 1) % frames.value.length;
+    if (playing.value && me === run) {
+      // next burst the phone hasn't got (all of them, unless a code or ack said otherwise)
+      do index.value = (index.value + 1) % frames.value.length;
+      while (acked.value.has(index.value) && acked.value.size < frames.value.length);
+    }
   }
 }
 
@@ -99,16 +114,73 @@ function stopSound() {
   }
 }
 
+// --- Two-way: acks from the phone ---
+
+const acked = shallowRef(new Set<number>()); // chunks the phone says it has: not shown again
+const listening = ref(false);
+const acksHeard = ref(0);
+const level = ref(0);
+const listenError = ref('');
+let unlisten: (() => void) | undefined;
+const allAcked = computed(() => mode.value === 'duplex' && !!frames.value.length && acked.value.size === frames.value.length);
+
+async function startListening() {
+  listenError.value = '';
+  const [, id, , n] = frames.value[0].split('|');
+  try {
+    unlisten = await listen(
+      (text) => {
+        const have = readAck(text, id, Number(n));
+        if (!have) return;
+        acksHeard.value++;
+        acked.value = new Set([...acked.value, ...have]);
+        if (allAcked.value) stopListening();
+      },
+      (rms) => (level.value = rms),
+    );
+    listening.value = true;
+  } catch (e) {
+    listenError.value = window.isSecureContext
+      ? `Couldn't start the microphone: ${(e as Error).message}`
+      : 'The microphone needs HTTPS. Open this page over https://.';
+  }
+}
+
+// Typed code from the phone (words naming the chunks it's missing): send only those from now on.
+const typedCode = ref('');
+const codeError = ref('');
+function applyCode() {
+  const [, id, , n] = frames.value[0].split('|');
+  const missing = readCode(typedCode.value, id, Number(n));
+  if (typeof missing === 'string') {
+    codeError.value = missing;
+    return;
+  }
+  codeError.value = '';
+  acked.value = new Set(frames.value.map((_, k) => k).filter((k) => !missing.includes(k)));
+  index.value = missing[0];
+  typedCode.value = '';
+}
+const remaining = computed(() => frames.value.length - acked.value.size);
+
+function stopListening() {
+  unlisten?.();
+  unlisten = undefined;
+  listening.value = false;
+  level.value = 0;
+}
+
 onUnmounted(() => {
   clearInterval(timer);
   stopSound();
+  stopListening();
   actx?.close();
 });
 
-const kb = (n: number) => (n / 1024).toFixed(1) + ' KB';
+const kb = (n: number) => (n < 1024 ? `${Math.round(n)} B` : (n / 1024).toFixed(1) + ' KB');
 const duration = (s: number) => (s < 90 ? `${Math.ceil(s)} s` : `${Math.round(s / 60)} min`);
 const loopSec = () =>
-  mode.value === 'qr' ? frames.value.length / fps.value : frames.value.length * ((burstSec.value || 3.8) + GAP_MS / 1000);
+  mode.value !== 'sound' ? (frames.value.length - acked.value.size) / fps.value : frames.value.length * ((burstSec.value || 3.8) + GAP_MS / 1000);
 const tab = (on: boolean) => `rounded-md px-3 py-1.5 ${on ? 'bg-zinc-200 text-zinc-900' : 'bg-zinc-800 hover:bg-zinc-700'}`;
 </script>
 
@@ -145,10 +217,37 @@ const tab = (on: boolean) => `rounded-md px-3 py-1.5 ${on ? 'bg-zinc-200 text-zi
     <div class="flex gap-2 text-sm">
       <button :class="tab(mode === 'qr')" @click="mode = 'qr'">QR codes</button>
       <button :class="tab(mode === 'sound')" @click="mode = 'sound'">Sound</button>
+      <button :class="tab(mode === 'duplex')" @click="mode = 'duplex'">Two-way</button>
     </div>
 
-    <template v-if="mode === 'qr'">
+    <div
+      v-if="allAcked"
+      class="flex aspect-square w-full max-w-64 flex-col items-center justify-center gap-2 rounded-xl bg-emerald-950 text-emerald-300"
+    >
+      <div class="text-5xl">✓</div>
+      <div class="text-sm">The phone has every chunk</div>
+    </div>
+
+    <template v-else-if="mode !== 'sound'">
+      <div v-if="mode === 'duplex'" class="flex w-full flex-wrap items-center justify-center gap-3 text-sm text-zinc-400">
+        <button v-if="!listening" class="rounded-md bg-white px-3 py-1.5 font-medium text-zinc-900" @click="startListening">
+          Listen for the phone
+        </button>
+        <button v-else class="rounded-md bg-zinc-800 px-3 py-1.5" @click="stopListening">Stop listening</button>
+        <span>Phone has {{ acked.size }} / {{ frames.length }}</span>
+        <span v-if="listening" class="flex items-center gap-2">
+          🎙️
+          <span class="inline-block h-1.5 w-16 overflow-hidden rounded bg-zinc-800">
+            <span class="block h-full bg-sky-400" :style="{ width: Math.min(100, level * 400) + '%' }" />
+          </span>
+          {{ acksHeard }} acks
+        </span>
+        <span v-if="listenError" class="w-full text-center text-red-400">{{ listenError }}</span>
+      </div>
       <canvas ref="canvas" class="max-w-full rounded-lg bg-white" />
+      <p v-if="acked.size && mode !== 'duplex'" class="text-sm text-amber-300">
+        Sending only the {{ remaining }} chunk{{ remaining === 1 ? '' : 's' }} the phone is missing
+      </p>
       <div class="flex w-full flex-wrap items-center justify-center gap-4 text-sm text-zinc-400">
         <span>Frame {{ index + 1 }} / {{ frames.length }}</span>
         <label class="flex items-center gap-2">
@@ -184,5 +283,18 @@ const tab = (on: boolean) => `rounded-md px-3 py-1.5 ${on ? 'bg-zinc-200 text-zi
         <button class="rounded-md bg-zinc-800 px-4 py-2 hover:bg-zinc-700" @click="clear">Another file</button>
       </div>
     </template>
+
+    <form v-if="!allAcked && frames.length" class="flex w-full max-w-md flex-wrap gap-2 text-sm" @submit.prevent="applyCode">
+      <input
+        v-model="typedCode"
+        placeholder="Phone's code, e.g. coyote-blue-angus"
+        autocapitalize="off"
+        autocomplete="off"
+        spellcheck="false"
+        class="min-w-0 flex-1 rounded-md bg-zinc-900 px-3 py-1.5 font-mono text-zinc-100 placeholder:text-zinc-600"
+      />
+      <button class="rounded-md bg-zinc-800 px-3 py-1.5 hover:bg-zinc-700" :disabled="!typedCode.trim()">Send only those</button>
+      <span v-if="codeError" class="w-full text-red-400">{{ codeError }}</span>
+    </form>
   </section>
 </template>

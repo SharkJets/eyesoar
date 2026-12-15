@@ -2,11 +2,13 @@
 import { ref, shallowRef, computed, watch, onUnmounted } from 'vue';
 import wasmUrl from 'zxing-wasm/reader/zxing_reader.wasm?url';
 import { Receiver } from '../lib/frames.ts';
-import { soundRx } from '../lib/sound.ts';
+import { listen, soundTx, playWave } from '../lib/sound.ts';
+import { missingCode } from '../lib/words.ts';
 
 type Detector = { detect(src: HTMLVideoElement): Promise<{ rawValue: string }[]> };
 
-const mode = ref<'camera' | 'mic'>('camera');
+// camera: read QR codes · mic: hear sound bursts · duplex: read QR codes and beep acks back to the sender
+const mode = ref<'camera' | 'mic' | 'duplex'>('camera');
 const video = ref<HTMLVideoElement | null>(null);
 const rx = shallowRef(new Receiver());
 const tick = ref(0); // bumped on each new frame, since Receiver isn't reactive
@@ -21,7 +23,8 @@ const lastErr = ref('');
 const result = ref<{ file: File; url: string } | null>(null);
 let stream: MediaStream | undefined;
 let raf = 0;
-let actx: AudioContext | undefined;
+let unlisten: (() => void) | undefined;
+const acksSent = ref(0);
 let startedAt = 0; // time of the first new chunk
 const took = ref(0); // seconds, set when done
 
@@ -42,7 +45,39 @@ async function start() {
   error.value = '';
   looks.value = reads.value = 0;
   lastErr.value = '';
-  return mode.value === 'camera' ? startCamera() : startMic();
+  if (mode.value === 'mic') return startMic();
+  // Two-way: the AudioContext for the acks must be made here, in the click, before any await.
+  const ackCtx = mode.value === 'duplex' ? new AudioContext() : undefined;
+  await startCamera();
+  if (ackCtx) scanning.value ? ackLoop(ackCtx) : ackCtx.close();
+}
+
+// Two-way: beep what we have to the sender whenever it changes, and every few seconds anyway (beeps get missed).
+async function ackLoop(ctx: AudioContext) {
+  acksSent.value = 0;
+  try {
+    await ctx.resume();
+    const tx = await soundTx(ctx.sampleRate);
+    let lastGot = -1;
+    let lastAt = 0;
+    for (;;) {
+      const r = rx.value;
+      if (r.done) {
+        for (let i = 0; i < 2; i++) await playWave(ctx, tx(r.ack())).done; // "got it all", twice in case one is missed
+        acksSent.value += 2;
+        break;
+      }
+      if (!scanning.value) break;
+      if (r.n && (r.chunks.size !== lastGot || performance.now() - lastAt > 4000)) {
+        lastGot = r.chunks.size;
+        lastAt = performance.now();
+        acksSent.value++;
+        await playWave(ctx, tx(r.ack())).done;
+      } else await new Promise((w) => setTimeout(w, 250));
+    }
+  } finally {
+    ctx.close();
+  }
 }
 
 async function startCamera() {
@@ -83,26 +118,14 @@ function loop(detector: Detector) {
 
 async function startMic() {
   try {
-    actx = new AudioContext(); // created in the click: browsers only allow audio after a gesture
-    // Raw audio: echo cancellation and noise suppression would eat the tones.
-    stream = await navigator.mediaDevices.getUserMedia({
-      audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false },
-      video: false,
-    });
     engine.value = 'ggwave';
-    const hear = await soundRx(actx.sampleRate);
-    const proc = actx.createScriptProcessor(1024, 1, 1); // ponytail: deprecated but universal; AudioWorklet if it ever goes
-    proc.onaudioprocess = (e) => {
-      if (!scanning.value) return;
-      const samples = e.inputBuffer.getChannelData(0);
-      looks.value++;
-      level.value = Math.sqrt(samples.reduce((s, x) => s + x * x, 0) / samples.length);
-      const text = hear(samples);
-      if (text) onText(text);
-    };
-    actx.createMediaStreamSource(stream).connect(proc);
-    proc.connect(actx.destination); // a ScriptProcessor only runs while connected to the output
-    await actx.resume();
+    unlisten = await listen(
+      (text) => scanning.value && onText(text),
+      (rms) => {
+        looks.value++;
+        level.value = rms;
+      },
+    );
     scanning.value = true;
   } catch (e) {
     error.value = window.isSecureContext
@@ -128,6 +151,12 @@ async function finish() {
     const file = await rx.value.file();
     took.value = (performance.now() - startedAt) / 1000;
     result.value = { file, url: URL.createObjectURL(file) };
+    // Autosave: start the download straight away. Browsers may still ask, or block it without a tap,
+    // so the Save button stays as the fallback.
+    const a = document.createElement('a');
+    a.href = result.value.url;
+    a.download = file.name;
+    a.click();
   } catch (e) {
     error.value = `${(e as Error).message}. Scan again.`;
     reset();
@@ -139,12 +168,12 @@ function stop() {
   cancelAnimationFrame(raf);
   stream?.getTracks().forEach((t) => t.stop());
   stream = undefined;
-  actx?.close();
-  actx = undefined;
+  unlisten?.();
+  unlisten = undefined;
   level.value = 0;
 }
 
-// Switching between camera and mic starts a fresh transfer (the two use different chunk sizes).
+// Switching modes starts a fresh transfer (sound uses a different chunk size).
 watch(mode, () => {
   stop();
   reset();
@@ -164,10 +193,13 @@ const share = () => navigator.share({ files: [result.value!.file] }).catch(() =>
 const got = computed(() => (tick.value, rx.value.chunks.size));
 const total = computed(() => (tick.value, rx.value.n));
 const cells = computed(() => (tick.value, Array.from({ length: rx.value.n }, (_, k) => rx.value.chunks.has(k))));
-const kb = (n: number) => (n / 1024).toFixed(1) + ' KB';
+// A few chunks left: show them as words to type into the sender, so it loops only those.
+const code = computed(() => (tick.value, missingCode(rx.value.id, rx.value.n, (k) => rx.value.chunks.has(k))));
+const kb = (n: number) => (n < 1024 ? `${Math.round(n)} B` : (n / 1024).toFixed(1) + ' KB');
 const rate = (n: number) => (n < 1024 ? `${Math.round(n)} B/s` : `${kb(n)}/s`);
 const tab = (on: boolean) => `rounded-md px-3 py-1.5 ${on ? 'bg-zinc-200 text-zinc-900' : 'bg-zinc-800 hover:bg-zinc-700'}`;
-const bytes = computed(() => (tick.value, [...rx.value.chunks.values()].reduce((s, c) => s + c.length, 0)));
+// file bytes received: stream bytes minus the leading meta header once we know its size
+const bytes = computed(() => (tick.value, rx.value.meta, Math.max(0, [...rx.value.chunks.values()].reduce((s, c) => s + c.length, 0) - rx.value.headLen)));
 // Recomputed on every decoder pass (looks), so the rate drops while no new chunks arrive.
 const speed = computed(() => {
   const s = (looks.value, (performance.now() - startedAt) / 1000);
@@ -204,6 +236,7 @@ onUnmounted(() => {
       <div class="rounded-xl bg-zinc-900 p-4">
         <div class="truncate text-lg">{{ result.file.name }}</div>
         <div class="text-sm text-zinc-400">{{ kb(result.file.size) }} in {{ took.toFixed(1) }} s · {{ rate(result.file.size / Math.max(took, 0.1)) }} · checksum OK</div>
+        <div class="mt-1 text-xs text-zinc-500">Saving to your downloads. If nothing appeared, tap Save.</div>
       </div>
       <div class="flex flex-wrap gap-2">
         <a :href="result.url" :download="result.file.name" class="rounded-md bg-white px-4 py-2 font-medium text-zinc-900">
@@ -219,18 +252,21 @@ onUnmounted(() => {
       <div v-if="!scanning" class="flex gap-2 text-sm">
         <button :class="tab(mode === 'camera')" @click="mode = 'camera'">Camera</button>
         <button :class="tab(mode === 'mic')" @click="mode = 'mic'">Microphone</button>
+        <button :class="tab(mode === 'duplex')" @click="mode = 'duplex'">Two-way</button>
       </div>
       <p v-if="!scanning" class="text-zinc-400">
         {{
           mode === 'camera'
             ? 'Point the camera at the QR codes on the sending screen.'
-            : 'Press Play on the sending device (Sound mode) and hold this phone close to its speaker.'
+            : mode === 'mic'
+              ? 'Press Play on the sending device (Sound mode) and hold this phone close to its speaker.'
+              : 'Sender in Two-way mode, with “Listen for the phone” on. Point the camera at its QR codes and turn this phone’s volume up: it beeps back what it has, so the sender skips those.'
         }}
       </p>
 
       <div
         class="relative mx-auto aspect-square w-full max-w-[30dvh] overflow-hidden rounded-xl bg-black"
-        :class="{ hidden: !scanning || mode !== 'camera' }"
+        :class="{ hidden: !scanning || mode === 'mic' }"
       >
         <video ref="video" autoplay playsinline muted class="size-full object-cover" />
       </div>
@@ -248,13 +284,14 @@ onUnmounted(() => {
 
       <p v-if="scanning" class="font-mono text-xs break-words text-zinc-500">
         {{ engine }} ·
-        {{ mode === 'camera' ? `${video?.videoWidth}×${video?.videoHeight}` : `level ${level.toFixed(3)}` }}
+        {{ mode === 'mic' ? `level ${level.toFixed(3)}` : `${video?.videoWidth}×${video?.videoHeight}` }}
+        <template v-if="mode === 'duplex'"> · acks sent {{ acksSent }}</template>
         · looked {{ looks }} · read {{ reads }}
         <span v-if="lastErr" class="text-red-400"> · {{ lastErr }}</span>
       </p>
 
       <button v-if="!scanning" class="self-start rounded-md bg-white px-4 py-2 font-medium text-zinc-900" @click="start">
-        {{ mode === 'camera' ? 'Start camera' : 'Start listening' }}
+        {{ mode === 'mic' ? 'Start listening' : 'Start camera' }}
       </button>
       <button v-else class="self-start rounded-md bg-zinc-800 px-4 py-2" @click="stop">Stop</button>
 
@@ -269,6 +306,10 @@ onUnmounted(() => {
         </div>
         <div class="h-2 overflow-hidden rounded bg-zinc-800">
           <div class="h-full bg-emerald-400 transition-all" :style="{ width: (100 * got) / total + '%' }" />
+        </div>
+        <div v-if="code" class="rounded-lg bg-zinc-900 px-3 py-2 text-sm">
+          <div class="text-zinc-400">Almost there. Type this into the sender to send only what's missing:</div>
+          <div class="font-mono text-lg break-words text-amber-300 select-all">{{ code }}</div>
         </div>
         <div ref="gridEl" class="grid min-h-6 flex-1 gap-px" :style="gridStyle">
           <span v-for="(ok, k) in cells" :key="k" class="rounded-[1px]" :class="ok ? 'bg-emerald-400' : 'bg-zinc-700'" />

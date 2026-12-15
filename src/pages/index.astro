@@ -1,5 +1,107 @@
 ---
 import Layout from '../layouts/Layout.astro';
 import Send from '../components/Send.vue';
+
+const shots = [
+  { src: '/screenshots/send-qr.png', w: 520, alt: 'Send page showing a looping QR code for boarding-pass.pdf', caption: 'Pick a file: it loops as QR codes.' },
+  { src: '/screenshots/scan-progress.png', w: 390, alt: 'Phone scanning, 63 of 67 chunks, with a missing-chunk word code', caption: 'The phone scans. Near the end it shows a word code.' },
+  { src: '/screenshots/scan-received.png', w: 390, alt: 'Phone showing the received file with checksum OK', caption: 'Done: checksum checked, saved automatically.' },
+  { src: '/screenshots/send-twoway.png', w: 520, alt: 'Send page in two-way mode: phone has 62 of 67', caption: 'Two-way: the page hears what the phone has…' },
+  { src: '/screenshots/scan-twoway.png', w: 390, alt: 'Phone in two-way mode, sending acks', caption: '…because the phone beeps it back.' },
+  { src: '/screenshots/scan-sound.png', w: 390, alt: 'Phone listening to a file sent as sound', caption: 'Sound: tiny files, no camera needed.' },
+];
+const modes = [
+  { name: 'QR codes', speed: '5–10 KB/s', body: 'The page loops the file as QR codes. The phone reads them with its camera, in any order; missed ones come round again.' },
+  { name: 'Sound', speed: '~9 B/s', body: 'The page plays the file as short beeps and the phone listens. Slow, so for notes, links and passwords, but it needs no camera.' },
+  { name: 'Two-way', speed: 'QR speed, less waiting', body: 'QR codes one way, beeps the other: the phone beeps back what it already has and the page stops showing it, so the end of a transfer is quick.' },
+];
 ---
-<Layout title="Send"><Send client:only="vue" /></Layout>
+<Layout title="Send">
+  <Send client:only="vue" />
+
+  <div id="about" class="mt-12 space-y-12 text-zinc-300">
+    <section class="space-y-4">
+      <h2 class="text-xl font-semibold text-zinc-100">How it works</h2>
+      <ol class="grid gap-3 sm:grid-cols-3">
+        <li class="rounded-xl bg-zinc-900 p-4">
+          <div class="text-sm text-zinc-500">1</div>
+          Choose a file on this page. It never leaves this device: there is no upload and no server.
+        </li>
+        <li class="rounded-xl bg-zinc-900 p-4">
+          <div class="text-sm text-zinc-500">2</div>
+          On your phone, open <a href="/scan/" class="text-zinc-100 underline">/scan</a> on this site and point the camera at the screen (or let it listen).
+        </li>
+        <li class="rounded-xl bg-zinc-900 p-4">
+          <div class="text-sm text-zinc-500">3</div>
+          The phone rebuilds the file, checks its SHA-256 checksum, and saves it.
+        </li>
+      </ol>
+    </section>
+
+    <section class="space-y-4">
+      <h2 class="text-xl font-semibold text-zinc-100">Three ways to send</h2>
+      <div class="grid gap-3 sm:grid-cols-3">
+        {modes.map((m) => (
+          <div class="rounded-xl bg-zinc-900 p-4">
+            <div class="flex items-baseline justify-between gap-2">
+              <h3 class="font-medium text-zinc-100">{m.name}</h3>
+              <span class="text-xs text-zinc-500">{m.speed}</span>
+            </div>
+            <p class="mt-2 text-sm text-zinc-400">{m.body}</p>
+          </div>
+        ))}
+      </div>
+    </section>
+
+    <section class="space-y-4">
+      <h2 class="text-xl font-semibold text-zinc-100">Screenshots</h2>
+      <div class="-mx-4 flex snap-x gap-4 overflow-x-auto px-4 pb-2">
+        {shots.map((s) => (
+          <figure class="shrink-0 snap-start">
+            <img
+              src={s.src}
+              alt={s.alt}
+              width={s.w}
+              height={700}
+              loading="lazy"
+              class="h-96 w-auto rounded-xl border border-zinc-800"
+            />
+            <figcaption class="mt-2 max-w-56 text-sm text-zinc-400">{s.caption}</figcaption>
+          </figure>
+        ))}
+      </div>
+    </section>
+
+    <section class="grid gap-3 sm:grid-cols-2">
+      <div class="rounded-xl bg-zinc-900 p-4">
+        <h3 class="font-medium text-zinc-100">Word codes for the last few chunks</h3>
+        <p class="mt-2 text-sm text-zinc-400">
+          When only a few chunks are missing, the phone shows them as words, like <span class="font-mono text-amber-300">coyote-blue-angus</span>.
+          Type them (or just their first three letters) into the box on this page and it sends only those.
+        </p>
+      </div>
+      <div class="rounded-xl bg-zinc-900 p-4">
+        <h3 class="font-medium text-zinc-100">Works offline</h3>
+        <p class="mt-2 text-sm text-zinc-400">
+          Add it to your home screen once and it works with no internet, on both devices. Nothing is ever sent
+          anywhere: no account, no tracking, no network needed.
+        </p>
+      </div>
+      <div class="rounded-xl bg-zinc-900 p-4">
+        <h3 class="font-medium text-zinc-100">Tips</h3>
+        <ul class="mt-2 list-disc space-y-1 pl-4 text-sm text-zinc-400">
+          <li>Make the QR code big and fill most of the phone's view with it.</li>
+          <li>Slow the speed down if the phone misses a lot of frames.</li>
+          <li>For sound, turn the volume up and keep the phone close.</li>
+        </ul>
+      </div>
+      <div class="rounded-xl bg-zinc-900 p-4">
+        <h3 class="font-medium text-zinc-100">Limits</h3>
+        <p class="mt-2 text-sm text-zinc-400">
+          QR transfers suit files up to a few hundred KB; sound suits a few hundred bytes. The camera and microphone
+          need HTTPS. On iPhone, Safari may ask before saving: tap Save if it doesn't happen on its own.
+        </p>
+      </div>
+    </section>
+  </div>
+</Layout>

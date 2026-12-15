@@ -1,0 +1,167 @@
+# eyesoar
+
+Send a file from one device to another using only **QR codes and sound**. No upload, no server, no account, no network.
+
+Pick a file in the browser on one device; it stays there and is shown as a loop of QR codes (or played as beeps). Open the
+scan page on your phone, point the camera at the screen (or let it listen), and the phone rebuilds the file, checks its
+SHA-256 checksum and saves it.
+
+**Live:** https://eyesoar.sharkjets.com
+
+| Send | Scan | Received |
+| --- | --- | --- |
+| ![Send page looping QR codes](public/screenshots/send-qr.png) | ![Phone scanning, with a missing-chunk word code](public/screenshots/scan-progress.png) | ![Received, checksum OK](public/screenshots/scan-received.png) |
+
+| Two-way: sender | Two-way: phone | Sound |
+| --- | --- | --- |
+| ![Sender hearing the phone's acks](public/screenshots/send-twoway.png) | ![Phone beeping acks back](public/screenshots/scan-twoway.png) | ![Phone listening to a file sent as sound](public/screenshots/scan-sound.png) |
+
+## Features
+
+- **Three transfer modes**
+  - **QR codes** (5–10 KB/s): the sender loops the file as QR codes; the phone reads them in any order, and anything it
+    misses comes round again on the next loop.
+  - **Sound** (~9 B/s): the sender plays the file as short beeps ([ggwave](https://github.com/ggerganov/ggwave)) and the
+    phone listens. Slow, so for notes, links and passwords, but it needs no camera.
+  - **Two-way**: QR codes one way, beeps the other. The phone beeps back which chunks it already has and the sender stops
+    showing them, so the long tail at the end of a transfer goes away.
+- **Word codes**: when 8 or fewer chunks are missing, the phone shows them as words, like `coyote-blue-angus`. Type the
+  code (full words or just the first three letters) into the sender and it sends only those chunks. Works in every mode.
+- **Checked and saved automatically**: the phone verifies the size and SHA-256 of the rebuilt file, then starts the
+  download on its own (Save and Share buttons stay as a fallback).
+- **Live progress**: received / total size, chunks, transfer speed, and a grid of which chunks have arrived.
+- **Installable and offline**: a web app manifest plus a service worker that caches every built file, so once added to
+  the home screen it works in airplane mode.
+- **Diagnostics on screen**: the scan page shows which decoder is in use, the camera resolution or mic level, and how many
+  frames it has looked at and decoded, so "nothing happens" can be told apart from "camera not running" or "can't read".
+
+## How it works
+
+### The stream
+
+The file is prefixed with its details and split into equal chunks:
+
+```
+[ meta length: u16 ][ meta JSON {name, type, size, sha} ][ file bytes ]
+```
+
+Putting the details inside the stream keeps every frame the same size, whatever the chunk size (600 bytes for QR codes,
+84 for sound, because one ggwave burst carries at most 140 characters).
+
+### Frames
+
+Each chunk becomes one text frame, which is what a QR code or a sound burst carries:
+
+```
+ES1|<file id>|<chunk index>|<chunk count>|<base64 chunk>
+```
+
+The file id is the first 8 hex characters of the file's SHA-256. The receiver ignores frames from other files, duplicates,
+and anything malformed, and keeps chunks in a map until it has them all. A QR data frame is a version 20 code at error
+correction level L.
+
+### Acks (two-way mode)
+
+The phone beeps back what it has:
+
+```
+EA1|<file id>|<start>|<base64 bitmap>
+```
+
+meaning "I have every chunk before `start`, and these of the next 720". That fits one 140-character burst. For files under
+720 chunks (about 430 KB) one ack covers everything; bigger files are acked a window at a time. The phone acks whenever it
+gets something new and every 4 seconds anyway, and beeps a final "got it all" twice.
+
+### Word codes
+
+The first word is a check byte from the file id (so a code for another file is rejected). Each missing chunk index follows
+in base 256: one word per chunk for files of up to 256 chunks, two up to 65,536. The 256 words in
+[`src/lib/words.ts`](src/lib/words.ts) all have a unique first three letters.
+
+### Decoding
+
+- **QR**: the browser's built-in `BarcodeDetector` where it reads QR codes (Android Chrome, macOS); otherwise ZXing compiled
+  to WebAssembly ([barcode-detector](https://github.com/Sec-ant/barcode-detector) /
+  [zxing-wasm](https://github.com/Sec-ant/zxing-wasm)), served from this site rather than a CDN.
+- **Sound**: [ggwave](https://github.com/ggerganov/ggwave) (FSK with error correction, wasm bundled in its JS), audible
+  "fastest" protocol. The mic is opened with echo cancellation, noise suppression and auto gain off, since those would eat
+  the tones.
+
+## Using it
+
+1. Open the site on the sending device and choose a file.
+2. Pick a mode: **QR codes**, **Sound** or **Two-way**.
+3. On the phone, open `/scan`, choose the matching mode (Camera, Microphone or Two-way) and press Start.
+4. In Two-way mode, also press **Listen for the phone** on the sender, and turn the phone's volume up.
+5. If the phone shows a word code near the end, type it into the box on the sender.
+
+Tips: make the QR code big and fill most of the phone's view with it; slow the speed slider down if the phone misses a lot
+of frames; for sound, turn the volume up and keep the phone 10–30 cm from the speaker.
+
+## Development
+
+Requires Node 24+ and pnpm 10.
+
+```sh
+pnpm install
+pnpm dev        # https://localhost:4321 and https://<your-ip>:4321 (self-signed, so phones can use the camera)
+pnpm check      # round-trip tests: frame codec, acks, word codes, and a sound loopback through ggwave
+pnpm build      # static site in dist/, plus dist/sw.js
+pnpm preview
+```
+
+The dev server uses a self-signed certificate: phones allow the camera after you accept the warning, but they won't
+install the app or run the service worker from it. The service worker is only registered in production builds.
+
+### Layout
+
+```
+src/
+  pages/index.astro       send page, plus the "how it works" section
+  pages/scan.astro        scan page
+  components/Send.vue     file picker, QR loop, sound player, ack listener, word-code box
+  components/Scan.vue     camera / mic / two-way receiver, progress, autosave
+  layouts/Layout.astro    shell, manifest, service worker registration
+  lib/frames.ts           stream, frames, Receiver, acks
+  lib/sound.ts            ggwave encode/decode, play a burst, listen on the mic
+  lib/words.ts            word list and missing-chunk codes
+  sw.js                   service worker template (the build fills in the file list)
+scripts/check.ts          the tests behind `pnpm check`
+public/                   manifest, icons, screenshots, CNAME
+astro.config.mjs          also writes dist/sw.js after each build
+```
+
+Stack: [Astro](https://astro.build), [Vue](https://vuejs.org), [Tailwind CSS](https://tailwindcss.com),
+[qrcode](https://github.com/soldair/node-qrcode), barcode-detector / zxing-wasm, ggwave.
+
+## Deployment
+
+### GitHub Pages (current)
+
+[`.github/workflows/pages.yml`](.github/workflows/pages.yml) runs `pnpm check` and `pnpm build` on every push to `main`
+and publishes `dist/` to GitHub Pages.
+
+One-time setup:
+
+1. Settings → Pages → Source: **GitHub Actions**.
+2. Settings → Pages → Custom domain: `eyesoar.sharkjets.com`, then **Enforce HTTPS** once the certificate is ready.
+3. DNS: a `CNAME` record for `eyesoar` pointing to `<user>.github.io` (DNS only, not proxied).
+
+### Docker / nginx (alternative)
+
+[`.github/workflows/pipeline.yml`](.github/workflows/pipeline.yml) builds an nginx image with `dist/` and
+[`nginx.conf`](nginx.conf) and pushes it to Docker Hub (needs the `DOCKER_USER` and `DOCKER_PASS` secrets). The nginx config
+allows the camera and microphone for the site itself, serves the manifest with the right type, caches the hashed
+`/_astro/` files for a year and never caches `sw.js` or the pages.
+
+Either way the site must be served over HTTPS with a real certificate: the camera, the microphone and installing the app
+all need it.
+
+## Limits
+
+- QR suits files up to a few hundred KB; sound suits a few hundred bytes (about 9 bytes a second).
+- iPhone Safari may ask before saving, or open a preview: tap Save if the download doesn't start on its own.
+- After a new version is deployed, an installed copy shows the previous version once and the new one from the next open
+  (the service worker updates in the background).
+- `ScriptProcessorNode` is deprecated but still universal; it is used for the mic until it needs replacing with an
+  AudioWorklet.

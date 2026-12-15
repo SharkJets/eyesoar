@@ -14,7 +14,7 @@ const offline = {
       const root = fileURLToPath(dir);
       const files = readdirSync(root, { recursive: true })
         .map((f) => f.replaceAll('\\', '/'))
-        .filter((f) => f !== 'sw.js' && statSync(root + f).isFile());
+        .filter((f) => f !== 'sw.js' && f !== 'CNAME' && statSync(root + f).isFile()); // CNAME: GitHub Pages config, not a page
       const hash = createHash('sha1');
       for (const f of files) hash.update(f).update(readFileSync(root + f));
       const urls = files.map((f) => '/' + f.replace(/(^|\/)index\.html$/, '$1')); // scan/index.html -> /scan/

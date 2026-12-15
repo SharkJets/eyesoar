@@ -40,11 +40,35 @@ export async function encode(file: Uint8Array, name: string, type: string, chunk
   return Array.from({ length: n }, (_, i) => `${MAGIC}|${id}|${i}|${n}|${toB64(stream.subarray(i * chunk, (i + 1) * chunk))}`);
 }
 
+// Acks (two-way mode): the receiver beeps back EA1|<file id>|<start>|<base64 bitmap>.
+// 720 bits = 90 bytes = 120 base64 chars; with the header that's at most 139, under ggwave's 140 per burst.
+export const ACK_MAGIC = 'EA1';
+const ACK_BITS = 720;
+
+/** Chunk indices an ack says the receiver has, or null if it isn't an ack for this file. */
+export function readAck(text: string, id: string, n: number): number[] | null {
+  const [magic, ackId, s, b64] = text.split('|');
+  const start = Number(s);
+  if (magic !== ACK_MAGIC || ackId !== id || b64 === undefined || !Number.isInteger(start) || start < 0) return null;
+  let bits: Uint8Array;
+  try {
+    bits = fromB64(b64);
+  } catch {
+    return null;
+  }
+  const have: number[] = [];
+  for (let k = 0; k < Math.min(start, n); k++) have.push(k);
+  for (let k = 0; k < bits.length * 8 && start + k < n; k++) if ((bits[k >> 3] >> (k & 7)) & 1) have.push(start + k);
+  return have;
+}
+
 export class Receiver {
   id = '';
   n = 0;
   chunks = new Map<number, Uint8Array>();
   #meta?: Meta;
+  /** Bytes of the stream before the file starts (length + meta JSON); known once meta is. */
+  headLen = 0;
 
   /** Feed one scanned or heard frame. Returns true if it added a new chunk. */
   add(text: string): boolean {
@@ -75,7 +99,10 @@ export class Receiver {
     if (head.length < 2 + len) return;
     try {
       const meta = JSON.parse(new TextDecoder().decode(head.subarray(2, 2 + len)));
-      if (typeof meta.name === 'string' && typeof meta.sha === 'string' && Number.isInteger(meta.size)) this.#meta = meta;
+      if (typeof meta.name === 'string' && typeof meta.sha === 'string' && Number.isInteger(meta.size)) {
+        this.#meta = meta;
+        this.headLen = 2 + len;
+      }
     } catch {
       /* corrupt meta: stays undefined, file() will fail */
     }
@@ -91,6 +118,15 @@ export class Receiver {
 
   get done() {
     return this.n > 0 && this.chunks.size === this.n && !!this.meta;
+  }
+
+  /** What we have, for the sender: every chunk before `start`, then a bitmap of the next ACK_BITS. Fits one sound burst. */
+  ack(): string {
+    let start = 0;
+    while (start < this.n && this.chunks.has(start)) start++;
+    const bits = new Uint8Array(Math.ceil(Math.min(ACK_BITS, this.n - start) / 8));
+    for (let k = 0; k < bits.length * 8; k++) if (this.chunks.has(start + k)) bits[k >> 3] |= 1 << (k & 7);
+    return `${ACK_MAGIC}|${this.id}|${start}|${toB64(bits)}`;
   }
 
   /** Rebuild the file and check its size and SHA-256. Throws if they don't match. */

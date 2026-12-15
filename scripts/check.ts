@@ -1,8 +1,9 @@
 // Round-trip checks, no camera or mic: split a buffer into frames, receive them shuffled with repeats, rebuild.
 // Then the same through sound: frames -> ggwave audio -> decoder -> file.
 import assert from 'node:assert/strict';
-import { encode, Receiver, CHUNK } from '../src/lib/frames.ts';
+import { encode, Receiver, CHUNK, readAck } from '../src/lib/frames.ts';
 import { SOUND_CHUNK, soundTx, soundRx } from '../src/lib/sound.ts';
+import { missingCode, readCode, MAX_CODE_MISSING } from '../src/lib/words.ts';
 
 const longName = 'a|b ' + 'x'.repeat(150) + '.bin'; // pipes and a long name must survive
 
@@ -32,6 +33,44 @@ for (const chunk of [CHUNK, SOUND_CHUNK]) {
   for (const f of await encode(new Uint8Array(2000), 'x', '')) r.add(f);
   r.chunks.set(r.n - 1, new Uint8Array([1])); // corrupt the last chunk
   await assert.rejects(r.file(), /Checksum/);
+}
+
+{
+  // Acks: report exactly what the receiver has (within the window), fit one burst, ignore other files.
+  for (const n of [1, 7, 700, 3000]) {
+    const frames = await encode(new Uint8Array(n * CHUNK - 200), 'f', '');
+    assert.equal(frames.length, n);
+    const r = new Receiver();
+    const kept = frames.filter((_, k) => k !== 2 && k % 3 !== 1); // a gap at 1 or 2, then scattered gaps
+    for (const f of kept) r.add(f);
+    const ack = r.ack();
+    assert.ok(ack.length <= 140, `ack fits one burst (n=${n}, ${ack.length} chars)`);
+    const have = new Set(readAck(ack, r.id, n));
+    const start = Number(ack.split('|')[2]);
+    for (let k = 0; k < n; k++) {
+      if (k < start + 720) assert.equal(have.has(k), r.chunks.has(k), `ack bit ${k} (n=${n})`);
+      else assert.equal(have.has(k), false, 'nothing claimed past the window');
+    }
+    assert.equal(readAck(ack, 'other-id', n), null);
+  }
+  const all = new Receiver();
+  for (const f of await encode(new Uint8Array(1500), 'f', '')) all.add(f);
+  assert.equal(readAck(all.ack(), all.id, all.n)!.length, all.n, 'a complete receiver acks everything');
+}
+
+{
+  // Word codes: missing chunks -> words -> back, by full word or 3-letter prefix; wrong file and junk rejected.
+  for (const n of [5, 256, 257, 3000]) {
+    const missing = [0, n - 1, Math.floor(n / 2)].filter((k, i, a) => a.indexOf(k) === i).sort((a, b) => a - b);
+    const code = missingCode('a7f00000', n, (k) => !missing.includes(k))!;
+    assert.equal(code.split('-').length, 1 + missing.length * (n <= 256 ? 1 : 2), code);
+    assert.deepEqual(readCode(code, 'a7f00000', n), missing);
+    assert.deepEqual(readCode(code.split('-').map((w) => w.slice(0, 3).toUpperCase()).join(' '), 'a7f00000', n), missing);
+    assert.equal(typeof readCode(code, 'b8000000', n), 'string', 'other file rejected');
+  }
+  assert.equal(missingCode('a7', 20, () => true), null, 'nothing missing: no code');
+  assert.equal(missingCode('a7', 20, (k) => k < 20 - MAX_CODE_MISSING - 1), null, 'too many missing: no code');
+  assert.equal(typeof readCode('coyote-zzz', 'a7', 20), 'string');
 }
 
 {

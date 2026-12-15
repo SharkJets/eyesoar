@@ -123,7 +123,8 @@ codes look too small to the camera.
 How the sender draws: QR matrices are built ahead in two workers ([`src/lib/qr.worker.ts`](src/lib/qr.worker.ts)),
 scaled up to fill their slots with smoothing off, and each update is held for a whole number of screen refreshes
 (so at 60 Hz the speeds that land exactly are 30, 20, 15, 12...; the label shows what's actually used). The phone asks
-for a 60 fps camera, at 1080p or 720p (many phones only do 60 fps at 720p). Text and documents
+for a 60 fps camera at 1080p and decodes with ZXing (the phone's built-in detector was dropped: much slower on
+Android). Text and documents
 are zipped first, so they go faster in file terms.
 
 ### Acks (two-way mode)
@@ -146,8 +147,8 @@ in base 256: one word per chunk for files of up to 256 chunks, two up to 65,536.
 
 ### Decoding
 
-- **QR**: the browser's built-in `BarcodeDetector` where it reads QR codes (Android Chrome, macOS); otherwise ZXing compiled
-  to WebAssembly ([barcode-detector](https://github.com/Sec-ant/barcode-detector) /
+- **QR**: ZXing compiled to WebAssembly (the browser's built-in `BarcodeDetector` was dropped: on Android it was far
+  slower) ([barcode-detector](https://github.com/Sec-ant/barcode-detector) /
   [zxing-wasm](https://github.com/Sec-ant/zxing-wasm)), served from this site rather than a CDN. Decoding runs in a pool
   of up to 3 Web Workers ([`src/lib/decode.worker.ts`](src/lib/decode.worker.ts)): each new camera frame goes to an
   idle worker, so frames decode in parallel off the main thread, and a frame that arrives while all are busy is skipped.
@@ -197,7 +198,7 @@ src/
   lib/frames.ts           stream, frames, Receiver, acks
   lib/sound.ts            ggwave encode/decode, play a burst, listen on the mic
   lib/words.ts            word list and missing-chunk codes
-  lib/decode.worker.ts    one QR decoder (native or ZXing), run as a pool by Scan.vue
+  lib/decode.worker.ts    one QR decoder (ZXing), run as a pool by Scan.vue
   lib/qr.worker.ts        builds QR matrices ahead for Send.vue
   sw.js                   service worker template (the build fills in the file list)
 scripts/check.ts          the tests behind `pnpm check`

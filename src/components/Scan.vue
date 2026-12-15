@@ -27,11 +27,8 @@ const took = ref(0); // seconds, set when done
 
 // --- Speed readout: what limits a transfer on this phone. Live once a second, and a summary to copy at the end. ---
 const cam = ref(''); // what the camera granted
-// Both ask for 60 fps: a faster camera is what lets the sender go past ~15 updates a second. Phones often offer 60 fps
-// only at 720p, so that's the second choice; the readout shows what was granted.
-const camMode = ref<'1080' | '720'>('1080');
-// Android's built-in detector may serve one frame at a time however many workers ask; ZXing runs in each worker.
-const decoder = ref<'auto' | 'zxing'>('auto');
+// Ask for 1080p at 60 fps: a faster camera is what lets the sender go past ~15 updates a second, and frames are shrunk
+// before decoding anyway (scale). The readout shows what was granted.
 const hint = ref(''); // positioning advice from how big the codes look to the camera
 const live = ref(''); // per-second rates
 const summary = ref('');
@@ -118,7 +115,7 @@ function makeSummary(file: File, secs: number) {
   return [
     `eyesoar transfer · ${new Date().toISOString()}`,
     `device: ${navigator.userAgent}`,
-    `camera: ${cam.value} (asked ${camMode.value}p at 60 fps), ${st.frames && secs ? (st.frames / secs).toFixed(1) : '?'} frames/s seen · decoder: ${engine.value}`,
+    `camera: ${cam.value} (asked 1080p at 60 fps), ${st.frames && secs ? (st.frames / secs).toFixed(1) : '?'} frames/s seen · decoder: ${engine.value}`,
     `file: ${file.size} B${r.meta?.z ? ` (zipped to ${r.meta.z} B)` : ''} in ${r.n} chunks · ${secs.toFixed(1)} s · ${kbs(file.size, secs)} KB/s of file`,
     `by quarter (KB/s): ${q.join(' / ')}`,
     `camera frames ${st.frames} · decodes ${st.decodes} (avg ${st.decodes ? Math.round(st.decodeMs / st.decodes) : 0} ms) · skipped ${st.skipped} (${st.frames ? Math.round((100 * st.skipped) / st.frames) : 0}%)`,
@@ -142,7 +139,6 @@ function startPool() {
   engine.value = 'starting';
   pool = Array.from({ length: size }, () => {
     const p = { w: new Worker(new URL('../lib/decode.worker.ts', import.meta.url), { type: 'module' }), busy: false, scale: 1 };
-    p.w.postMessage(decoder.value);
     p.w.onmessage = (e) => {
       p.busy = false;
       if (e.data.error) return void (lastErr.value = e.data.error); // shown on screen; keep scanning
@@ -211,8 +207,8 @@ async function startCamera() {
     stream = await navigator.mediaDevices.getUserMedia({
       video: {
         facingMode: 'environment',
-        width: { ideal: camMode.value === '1080' ? 1920 : 1280 },
-        height: { ideal: camMode.value === '1080' ? 1080 : 720 },
+        width: { ideal: 1920 },
+        height: { ideal: 1080 },
         frameRate: { ideal: 60 },
       },
       audio: false,
@@ -471,18 +467,6 @@ onUnmounted(() => {
         }}
       </p>
 
-      <label v-if="!scanning && mode !== 'mic'" class="flex items-center gap-2 text-sm text-zinc-400">
-        Camera
-        <select v-model="camMode" class="rounded-md bg-zinc-800 px-2 py-1.5">
-          <option value="1080">1080p</option>
-          <option value="720">720p (more phones give 60 fps)</option>
-        </select>
-        Decoder
-        <select v-model="decoder" class="rounded-md bg-zinc-800 px-2 py-1.5">
-          <option value="auto">Built-in</option>
-          <option value="zxing">ZXing</option>
-        </select>
-      </label>
 
       <!-- landscape: the camera's full width, for 3×2 and 4×2 grids -->
       <div

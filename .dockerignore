@@ -1,0 +1,4 @@
+# the image only needs the built site and the nginx config
+*
+!dist
+!nginx.conf

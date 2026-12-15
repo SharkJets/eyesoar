@@ -34,7 +34,7 @@ jobs:
         password: ${{ secrets.DOCKER_PASS }}
     - name: Build the Docker image
       if: github.event_name == 'push'
-      run: docker build -t ${{ secrets.DOCKER_USER }}/eyesoar:latest .
+      run: docker build -t ${{ secrets.DOCKER_USER }}/eyesoar-sharkjets-com:latest .
     - name: Push the docker image
       if: github.event_name == 'push'
-      run: docker push ${{ secrets.DOCKER_USER }}/eyesoar:latest
+      run: docker push ${{ secrets.DOCKER_USER }}/eyesoar-sharkjets-com:latest

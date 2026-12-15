@@ -187,7 +187,8 @@ all need it.
 
 - QR suits files up to a few hundred KB; sound suits a few hundred bytes (about 9 bytes a second).
 - iPhone Safari may ask before saving, or open a preview: tap Save if the download doesn't start on its own.
-- After a new version is deployed, an installed copy shows the previous version once and the new one from the next open
-  (the service worker updates in the background).
+- Pages load from the network whenever the site is reachable, and from the offline cache only when it isn't, so an
+  installed copy runs the current version once it's online. A phone that installed a version from before this
+  change shows the old page one more time, then the new one from the next open.
 - `ScriptProcessorNode` is deprecated but still universal; it is used for the mic until it needs replacing with an
   AudioWorklet.

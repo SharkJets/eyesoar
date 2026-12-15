@@ -2,129 +2,196 @@
 import Layout from '../layouts/Layout.astro';
 import Send from '../components/Send.vue';
 
-const shots = [
-  {
-    src: '/screenshots/send-qr.png',
-    w: 520,
-    alt: 'Send page showing a looping QR code for boarding-pass.pdf',
-    title: 'On the computer: the file becomes QR codes',
-    body: [
-      'Choose a file and this page splits it into chunks and loops them as QR codes, about 8 a second. Nothing is uploaded: the file never leaves the page.',
-      'Switch between QR codes, Sound and Two-way, slow the loop down if the phone misses frames, or make the code smaller.',
-    ],
-  },
-  {
-    src: '/screenshots/scan-progress.png',
-    w: 390,
-    alt: 'Phone scanning, 63 of 67 chunks, with a missing-chunk word code',
-    title: 'On the phone: scan, check, save',
-    body: [
-      'Open /scan, point the camera at the screen, and watch the chunks fill in, in any order. After one pass the page sends mixed frames, so any frame you catch fills a gap: nothing has to come round again.',
-      'Near the end it shows the last few missing chunks as words, like maple-arrow-brick: type them on the computer and it sends only those. When the last chunk lands, the SHA-256 checksum is checked and the file saves itself.',
-    ],
-  },
+// Lucide-style icon paths (24×24, stroked)
+const icon = {
+  arrow: '<path d="M5 12h14M12 5l7 7-7 7"/>',
+  scan: '<path d="M3 7V5a2 2 0 0 1 2-2h2M17 3h2a2 2 0 0 1 2 2v2M21 17v2a2 2 0 0 1-2 2h-2M7 21H5a2 2 0 0 1-2-2v-2M7 12h10"/>',
+  cloud: '<path d="M17.5 19H9a7 7 0 1 1 6.71-9h1.79a4.5 4.5 0 1 1 0 9Z"/>',
+  wifi: '<path d="M12 20h.01M2 8.82a15 15 0 0 1 20 0M5 12.86a10 10 0 0 1 14 0M8.5 16.43a5 5 0 0 1 7 0"/>',
+  shield: '<path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z"/><path d="m9 12 2 2 4-4"/>',
+  code: '<path d="m16 18 6-6-6-6M8 6l-6 6 6 6M14.5 4l-5 16"/>',
+  qr: '<rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><path d="M14 14h3v3h-3zM20 14v.01M14 20h.01M17 20h4v-3"/>',
+  sound: '<path d="M11 5 6 9H2v6h4l5 4V5Z"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07M19.07 4.93a10 10 0 0 1 0 14.14"/>',
+  swap: '<path d="m16 3 4 4-4 4M20 7H4M8 21l-4-4 4-4M4 17h16"/>',
+  zap: '<path d="M13 2 3 14h9l-1 8 10-12h-9l1-8z"/>',
+  wave: '<path d="M2 12h3l3-8 4 16 3-8h7"/>',
+  external: '<path d="M15 3h6v6M10 14 21 3M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/>',
+};
+const github =
+  '<path fill="currentColor" stroke="none" d="M12 .5a11.5 11.5 0 0 0-3.64 22.41c.58.1.79-.25.79-.56v-2c-3.2.7-3.87-1.37-3.87-1.37-.53-1.33-1.28-1.69-1.28-1.69-1.05-.72.08-.7.08-.7 1.16.08 1.77 1.19 1.77 1.19 1.03 1.77 2.7 1.26 3.36.96.1-.75.4-1.26.73-1.55-2.55-.29-5.24-1.28-5.24-5.68 0-1.26.45-2.28 1.19-3.09-.12-.29-.52-1.46.11-3.05 0 0 .97-.31 3.17 1.18a11 11 0 0 1 5.77 0c2.2-1.49 3.17-1.18 3.17-1.18.63 1.59.23 2.76.11 3.05.74.81 1.19 1.83 1.19 3.09 0 4.41-2.69 5.38-5.26 5.67.41.36.78 1.06.78 2.14v3.17c0 .31.21.67.8.56A11.5 11.5 0 0 0 12 .5Z"/>';
+
+const badges = [
+  { icon: icon.cloud, text: 'No upload', color: 'text-emerald-400' },
+  { icon: icon.wifi, text: 'Works offline', color: 'text-sky-400' },
+  { icon: icon.shield, text: 'SHA-256 check', color: 'text-zinc-300' },
+  { icon: icon.code, text: 'Open source', color: 'text-amber-400', href: 'https://github.com/SharkJets/eyesoar' },
+];
+const steps = [
+  { title: 'Choose a file', body: 'Pick a file on this page. It never leaves this device.', color: 'bg-emerald-300' },
+  { title: 'Scan it', body: 'On your phone, open /scan and point the camera at the screen (or let it listen).', color: 'bg-sky-400' },
+  { title: 'Get your file', body: 'The phone rebuilds the file, checks its SHA-256 and saves it.', color: 'bg-violet-400' },
 ];
 const modes = [
-  { name: 'QR codes', speed: '6–100 KB/s', body: 'The page loops the file as QR codes, up to eight at a time on a big screen. The phone reads them with its camera, in any order; after one pass every new frame fills whatever gap it has. Text and documents are zipped first, so they go faster still.' },
-  { name: 'Sound', speed: '~9 B/s', body: 'The page plays the file as short beeps and the phone listens. Slow, so for notes, links and passwords, but it needs no camera.' },
-  { name: 'Two-way', speed: 'QR speed, less waiting', body: 'QR codes one way, beeps the other: the phone beeps back what it already has and the page stops showing it, so the end of a transfer is quick.' },
+  { name: 'QR codes', icon: icon.qr, tile: 'bg-emerald-950 text-emerald-400', pill: 'text-emerald-300', pillIcon: icon.zap, speed: '6–100 KB/s', body: 'Your file becomes a stream of QR codes, up to eight at a time.', tag: 'Simple & reliable' },
+  { name: 'Sound', icon: icon.sound, tile: 'bg-sky-950 text-sky-400', pill: 'text-sky-300', pillIcon: icon.wave, speed: '~9 B/s', body: 'Short beeps the phone listens to, for notes, links and passwords.', tag: 'Very slow' },
+  { name: 'Two-way', icon: icon.swap, tile: 'bg-violet-950 text-violet-300', pill: 'text-violet-300', pillIcon: icon.zap, speed: 'QR speed', body: 'The phone beeps back what it has, so the page stops showing it.', tag: 'Less waiting' },
 ];
 ---
-<Layout title="Send">
-  <Send client:only="vue" />
+<Layout title="Send" wide>
+  <!-- Hero -->
+  <section class="grid items-center gap-8 pt-4 md:grid-cols-[1.4fr_1fr]">
+    <div>
+      <h1 class="text-4xl font-bold leading-tight tracking-tight sm:text-5xl">Send files from a computer<br class="hidden lg:block" /> page to a phone</h1>
+      <p class="mt-4 max-w-xl text-lg text-zinc-400 sm:text-xl">
+        A fast, private way to move a file with no network at all — no upload, no server.
+      </p>
+      <div class="mt-6 flex flex-wrap gap-3">
+        <a href="#send" class="inline-flex items-center gap-3 rounded-lg bg-white px-6 py-3 font-medium text-zinc-950 hover:bg-zinc-200">
+          <svg class="size-5" set:html={icon.arrow} fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" viewBox="0 0 24 24" aria-hidden="true" />
+          Send a file
+        </a>
+        <a href="/scan/" class="inline-flex items-center gap-3 rounded-lg border border-zinc-700 bg-zinc-900 px-6 py-3 font-medium hover:bg-zinc-800">
+          <svg class="size-5" set:html={icon.scan} fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" viewBox="0 0 24 24" aria-hidden="true" />
+          Scan on phone
+        </a>
+      </div>
+    </div>
 
-  <div id="about" class="mt-12 space-y-12 text-zinc-300">
-    <section class="space-y-4">
-      <h2 class="text-xl font-semibold text-zinc-100">How it works</h2>
-      <ol class="grid gap-3 sm:grid-cols-3">
-        <li class="rounded-xl bg-zinc-900 p-4">
-          <div class="text-sm text-zinc-500">1</div>
-          Choose a file on this page. It never leaves this device: there is no upload and no server.
-        </li>
-        <li class="rounded-xl bg-zinc-900 p-4">
-          <div class="text-sm text-zinc-500">2</div>
-          On your phone, open <a href="/scan/" class="text-zinc-100 underline">/scan</a> on this site and point the camera at the screen (or let it listen).
-        </li>
-        <li class="rounded-xl bg-zinc-900 p-4">
-          <div class="text-sm text-zinc-500">3</div>
-          The phone rebuilds the file, checks its SHA-256 checksum, and saves it.
-        </li>
+    <!-- Laptop → phone illustration -->
+    <svg viewBox="0 0 480 220" class="hidden w-full md:block" aria-hidden="true">
+      <defs>
+        <filter id="glow" x="-50%" y="-50%" width="200%" height="200%">
+          <feGaussianBlur stdDeviation="8" result="b" />
+          <feMerge><feMergeNode in="b" /><feMergeNode in="SourceGraphic" /></feMerge>
+        </filter>
+        <radialGradient id="halo" cx="50%" cy="50%" r="50%">
+          <stop offset="0" stop-color="#10b981" stop-opacity=".18" />
+          <stop offset="1" stop-color="#10b981" stop-opacity="0" />
+        </radialGradient>
+      </defs>
+      <ellipse cx="240" cy="120" rx="240" ry="110" fill="url(#halo)" />
+      <g fill="none" stroke="#10b981" stroke-opacity=".15">
+        <path d="M150 120a140 110 0 0 1 280 0" /><path d="M190 120a100 80 0 0 1 200 0" />
+      </g>
+      <!-- laptop -->
+      <g filter="url(#glow)">
+        <rect x="40" y="50" width="170" height="110" rx="10" fill="#18181b" stroke="#d4d4d8" stroke-width="3" />
+        <path d="M20 168h210l-12 14H32z" fill="#27272a" stroke="#d4d4d8" stroke-width="3" stroke-linejoin="round" />
+      </g>
+      <path d="M115 85h20l12 12v28a4 4 0 0 1-4 4h-28a4 4 0 0 1-4-4V89a4 4 0 0 1 4-4z" fill="none" stroke="#c084fc" stroke-width="3" stroke-linejoin="round" />
+      <!-- dots -->
+      <g fill="#34d399" filter="url(#glow)">
+        <circle cx="250" cy="112" r="5" /><circle cx="270" cy="112" r="5" /><circle cx="290" cy="112" r="5" /><circle cx="310" cy="112" r="5" /><circle cx="330" cy="112" r="5" />
+      </g>
+      <!-- phone -->
+      <g transform="rotate(6 400 112)" filter="url(#glow)">
+        <rect x="360" y="30" width="84" height="164" rx="16" fill="#18181b" stroke="#6ee7b7" stroke-width="3" />
+      </g>
+      <g transform="rotate(6 400 112)" fill="none" stroke="#34d399" stroke-width="3" stroke-linecap="round" stroke-linejoin="round">
+        <rect x="384" y="92" width="36" height="36" rx="8" stroke-opacity=".5" />
+        <path d="M402 100v16M395 109l7 7 7-7M394 121h16" />
+      </g>
+    </svg>
+  </section>
+
+  <!-- Badges -->
+  <ul class="mt-10 flex flex-wrap justify-center gap-3 sm:gap-6">
+    {badges.map((b) => (
+      <li>
+        <a href={b.href} class="inline-flex items-center gap-3 rounded-full border border-zinc-700 bg-zinc-900/60 px-5 py-2 text-zinc-200 hover:border-zinc-500">
+          <svg class={`size-6 ${b.color}`} set:html={b.icon} fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" viewBox="0 0 24 24" aria-hidden="true" />
+          {b.text}
+        </a>
+      </li>
+    ))}
+  </ul>
+
+  <!-- The sender -->
+  <section id="send" class="mx-auto mt-12 w-full max-w-3xl scroll-mt-4">
+    <Send client:only="vue" />
+  </section>
+
+  <!-- How it works · Three ways · What it looks like -->
+  <div id="about" class="mt-16 grid gap-10 text-zinc-300 lg:grid-cols-[1fr_1.4fr_1.3fr] lg:gap-0 lg:divide-x lg:divide-zinc-800">
+    <section class="lg:pr-8">
+      <h2 class="text-2xl font-semibold text-zinc-100">How it works</h2>
+      <ol class="mt-6 space-y-8">
+        {steps.map((s, i) => (
+          <li class="relative flex gap-4">
+            {i < steps.length - 1 && <span class="absolute left-4 top-10 h-[calc(100%-0.5rem)] w-px bg-zinc-700" />}
+            <span class={`flex size-8 shrink-0 items-center justify-center rounded-full text-lg font-bold text-zinc-950 ${s.color}`}>{i + 1}</span>
+            <div>
+              <h3 class="text-lg font-semibold text-zinc-100">{s.title}</h3>
+              <p class="text-zinc-400">
+                {i === 1 ? <>On your phone, open <a href="/scan/" class="text-zinc-100 underline">/scan</a> and point the camera at the screen (or let it listen).</> : s.body}
+              </p>
+            </div>
+          </li>
+        ))}
       </ol>
     </section>
 
-    <section class="space-y-4">
-      <h2 class="text-xl font-semibold text-zinc-100">Three ways to send</h2>
-      <div class="grid gap-3 sm:grid-cols-3">
+    <section class="lg:px-8">
+      <h2 class="text-2xl font-semibold text-zinc-100">Three ways to send</h2>
+      <div class="mt-6 space-y-3">
         {modes.map((m) => (
-          <div class="rounded-xl bg-zinc-900 p-4">
-            <div class="flex items-baseline justify-between gap-2">
-              <h3 class="font-medium text-zinc-100">{m.name}</h3>
-              <span class="text-xs text-zinc-500">{m.speed}</span>
+          <div class="flex items-center gap-4 rounded-xl border border-zinc-800 bg-zinc-900/60 p-4">
+            <span class={`flex size-14 shrink-0 items-center justify-center rounded-lg ${m.tile}`}>
+              <svg class="size-8" set:html={m.icon} fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" viewBox="0 0 24 24" aria-hidden="true" />
+            </span>
+            <div class="min-w-0 flex-1">
+              <h3 class="text-lg font-semibold text-zinc-100">{m.name}</h3>
+              <p class="text-sm text-zinc-400">{m.body}</p>
             </div>
-            <p class="mt-2 text-sm text-zinc-400">{m.body}</p>
-          </div>
-        ))}
-      </div>
-    </section>
-
-    <section class="space-y-4">
-      <h2 class="text-xl font-semibold text-zinc-100">What it looks like</h2>
-      <div class="space-y-8">
-        {shots.map((s) => (
-          <div class="grid grid-cols-[minmax(0,2fr)_minmax(0,3fr)] items-center gap-4 sm:gap-8">
-            <img
-              src={s.src}
-              alt={s.alt}
-              width={s.w}
-              height={700}
-              loading="lazy"
-              class="h-auto max-h-[28rem] w-auto max-w-full justify-self-center rounded-xl border border-zinc-800"
-            />
-            <div class="space-y-2">
-              <h3 class="font-medium text-zinc-100">{s.title}</h3>
-              {s.body.map((p) => <p class="text-sm text-zinc-400">{p}</p>)}
+            <div class="shrink-0 text-right">
+              <span class={`inline-flex items-center gap-1.5 rounded-full bg-zinc-800 px-3 py-1 text-sm font-semibold ${m.pill}`}>
+                <svg class="size-4" set:html={m.pillIcon} fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" viewBox="0 0 24 24" aria-hidden="true" />
+                {m.speed}
+              </span>
+              <div class="mt-2 text-sm text-zinc-400">{m.tag}</div>
             </div>
           </div>
         ))}
       </div>
     </section>
 
-    <section class="grid gap-3 sm:grid-cols-2">
-      <div class="rounded-xl bg-zinc-900 p-4">
-        <h3 class="font-medium text-zinc-100">Word codes for the last few chunks</h3>
-        <p class="mt-2 text-sm text-zinc-400">
-          When only a few chunks are missing, the phone shows them as words, like <span class="font-mono text-amber-300">coyote-blue-angus</span>.
-          Type them (or just their first three letters) into the box on this page and it sends only those.
-        </p>
+    <section class="lg:pl-8">
+      <h2 class="text-2xl font-semibold text-zinc-100">What it looks like</h2>
+      <div class="mt-6 grid grid-cols-[3fr_2fr] items-start gap-4">
+        {[
+          ['/screenshots/send-qr.png', 'Send page showing a looping QR code for boarding-pass.pdf'],
+          ['/screenshots/scan-progress.png', 'Phone scanning, 63 of 67 chunks, with a missing-chunk word code'],
+        ].map(([src, alt]) => (
+          <button type="button" class="shot cursor-zoom-in" aria-label={`Enlarge: ${alt}`}>
+            <img src={src} alt={alt} loading="lazy" class="w-full rounded-2xl border-2 border-zinc-300 bg-black p-1.5 transition hover:border-white" />
+          </button>
+        ))}
       </div>
-      <div class="rounded-xl bg-zinc-900 p-4">
-        <h3 class="font-medium text-zinc-100">Works offline</h3>
-        <p class="mt-2 text-sm text-zinc-400">
-          Add it to your home screen once and it works with no internet, on both devices. Nothing is ever sent
-          anywhere: no account, no tracking, no network needed.
-        </p>
-      </div>
-      <div class="rounded-xl bg-zinc-900 p-4">
-        <h3 class="font-medium text-zinc-100">Tips</h3>
-        <ul class="mt-2 list-disc space-y-1 pl-4 text-sm text-zinc-400">
-          <li>Make the QR code big and fill most of the phone's view with it.</li>
-          <li>Slow the speed down if the phone misses a lot of frames.</li>
-          <li>For sound, turn the volume up and keep the phone close.</li>
-        </ul>
-      </div>
-      <div class="rounded-xl bg-zinc-900 p-4">
-        <h3 class="font-medium text-zinc-100">Limits</h3>
-        <p class="mt-2 text-sm text-zinc-400">
-          QR transfers suit files up to a few hundred KB; sound suits a few hundred bytes. The camera and microphone
-          need HTTPS. On iPhone, Safari may ask before saving: tap Save if it doesn't happen on its own.
-        </p>
-      </div>
+      <dialog id="shot" class="m-auto max-h-[92dvh] max-w-[92vw] cursor-zoom-out bg-transparent p-0 backdrop:bg-black/80 backdrop:backdrop-blur-sm">
+        <img alt="" class="max-h-[92dvh] max-w-[92vw] rounded-2xl border-2 border-zinc-300 bg-black object-contain p-1.5" />
+      </dialog>
+      <script>
+        const d = document.getElementById('shot') as HTMLDialogElement;
+        const big = d.querySelector('img')!;
+        for (const b of document.querySelectorAll<HTMLButtonElement>('.shot'))
+          b.onclick = () => {
+            const img = b.querySelector('img')!;
+            big.src = img.src;
+            big.alt = img.alt;
+            d.showModal();
+          };
+        d.onclick = () => d.close(); // Esc closes it natively
+      </script>
     </section>
-
-    <p class="text-sm text-zinc-500">
-      eyesoar is open source:{' '}
-      <a href="https://github.com/SharkJets/eyesoar" class="text-zinc-300 underline hover:text-white" rel="noopener">github.com/SharkJets/eyesoar</a>.
-      The README explains the frame format, the acks and the word codes.
-    </p>
   </div>
+
+  <footer class="mt-16 flex flex-wrap items-center gap-x-6 gap-y-2 border-t border-zinc-800 pt-6 text-zinc-400">
+    <a href="https://github.com/SharkJets/eyesoar" rel="noopener" class="inline-flex items-center gap-2 font-medium text-zinc-100 hover:text-white">
+      <svg class="size-6" viewBox="0 0 24 24" aria-hidden="true" set:html={github} />
+      Open source on GitHub
+      <svg class="size-4" set:html={icon.external} fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" viewBox="0 0 24 24" aria-hidden="true" />
+    </a>
+    <span class="hidden h-5 w-px bg-zinc-700 sm:block"></span>
+    <span class="min-w-0 flex-1 text-sm">eyesoar is open source. Inspect the code, build it yourself, or contribute on GitHub. The README explains the frame format, the acks and the word codes.</span>
+  </footer>
 </Layout>

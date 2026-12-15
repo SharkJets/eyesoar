@@ -1,5 +1,6 @@
 // Round-trip checks, no camera or mic: split a buffer into frames, receive them shuffled with repeats, rebuild.
 // Then the same through sound: frames -> ggwave audio -> decoder -> file.
+import { randomBytes } from 'node:crypto';
 import assert from 'node:assert/strict';
 import { encode, Receiver, CHUNK, readAck } from '../src/lib/frames.ts';
 import { SOUND_CHUNK, soundTx, soundRx } from '../src/lib/sound.ts';
@@ -10,7 +11,7 @@ const longName = 'a|b ' + 'x'.repeat(150) + '.bin'; // pipes and a long name mus
 for (const chunk of [CHUNK, SOUND_CHUNK]) {
   for (const size of [0, 1, 600, 5000]) {
     const bytes = crypto.getRandomValues(new Uint8Array(size));
-    const frames = await encode(bytes, longName, 'application/x-test', chunk);
+    const { frames } = await encode(bytes, longName, 'application/x-test', chunk);
     if (chunk === SOUND_CHUNK) assert.ok(frames.every((f) => f.length <= 140), 'sound frames fit one ggwave burst');
 
     const stranger = new Receiver();
@@ -29,8 +30,30 @@ for (const chunk of [CHUNK, SOUND_CHUNK]) {
 }
 
 {
+  // Compression: text gets gzipped and comes back identical; random bytes are sent as they are.
+  const text = new TextEncoder().encode('the quick brown fox jumps over the lazy dog\n'.repeat(400));
+  const zipped = await encode(text, 'fox.txt', 'text/plain');
+  assert.ok(zipped.packed && zipped.packed < text.length / 10, `text compresses (${zipped.packed} of ${text.length})`);
+  const rz = new Receiver();
+  for (const f of zipped.frames) rz.add(f);
+  assert.equal(rz.meta?.z, zipped.packed);
+  assert.deepEqual(new Uint8Array(await (await rz.file()).arrayBuffer()), text);
+
+  const noise = crypto.getRandomValues(new Uint8Array(4000));
+  assert.equal((await encode(noise, 'n', '')).packed, undefined, 'random bytes are not gzipped');
+
+  // A zip bomb (meta claims a small size, the body expands to much more) is refused, not unpacked.
+  const big = new Uint8Array(5_000_000);
+  const bomb = (await encode(big, 'bomb', '')).frames.map((f) => f); // 5 MB of zeros, gzipped to a few KB
+  const rb = new Receiver();
+  for (const f of bomb) rb.add(f);
+  (rb.meta as { size: number }).size = 1000; // a sender lying about the size
+  await assert.rejects(rb.file(), /Checksum/);
+}
+
+{
   const r = new Receiver();
-  for (const f of await encode(new Uint8Array(2000), 'x', '')) r.add(f);
+  for (const f of (await encode(crypto.getRandomValues(new Uint8Array(2000)), 'x', '')).frames) r.add(f);
   r.chunks.set(r.n - 1, new Uint8Array([1])); // corrupt the last chunk
   await assert.rejects(r.file(), /Checksum/);
 }
@@ -38,7 +61,7 @@ for (const chunk of [CHUNK, SOUND_CHUNK]) {
 {
   // Acks: report exactly what the receiver has (within the window), fit one burst, ignore other files.
   for (const n of [1, 7, 700, 3000]) {
-    const frames = await encode(new Uint8Array(n * CHUNK - 200), 'f', '');
+    const { frames } = await encode(randomBytes(n * CHUNK - 200), 'f', ''); // random: won't gzip
     assert.equal(frames.length, n);
     const r = new Receiver();
     const kept = frames.filter((_, k) => k !== 2 && k % 3 !== 1); // a gap at 1 or 2, then scattered gaps
@@ -54,7 +77,7 @@ for (const chunk of [CHUNK, SOUND_CHUNK]) {
     assert.equal(readAck(ack, 'other-id', n), null);
   }
   const all = new Receiver();
-  for (const f of await encode(new Uint8Array(1500), 'f', '')) all.add(f);
+  for (const f of (await encode(new Uint8Array(1500), 'f', '')).frames) all.add(f);
   assert.equal(readAck(all.ack(), all.id, all.n)!.length, all.n, 'a complete receiver acks everything');
 }
 
@@ -76,7 +99,7 @@ for (const chunk of [CHUNK, SOUND_CHUNK]) {
 {
   const rate = 48000;
   const bytes = new TextEncoder().encode('hello over sound '.repeat(8));
-  const frames = await encode(bytes, 'hi.txt', 'text/plain', SOUND_CHUNK);
+  const { frames } = await encode(bytes, 'hi.txt', 'text/plain', SOUND_CHUNK);
   const tx = await soundTx(rate);
   const rx = await soundRx(rate);
   const r = new Receiver();

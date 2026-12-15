@@ -17,6 +17,10 @@ const frames = ref<string[]>([]);
 const index = ref(0);
 const fps = ref(8);
 const big = ref(true);
+const packed = ref<number>(); // gzipped size, when the file compresses
+// QR codes shown at once: 1, or a 2×2 grid (the scanner reads every code in a camera frame).
+// 4 by default when each code can still be big enough to read (~3 px a module); see draw().
+const codes = ref<1 | 4>(Math.min(innerWidth, innerHeight) >= 700 ? 4 : 1);
 const canvas = ref<HTMLCanvasElement | null>(null);
 let timer: ReturnType<typeof setInterval> | undefined;
 
@@ -25,31 +29,45 @@ async function pick(e: Event) {
   if (f) await load(f);
 }
 
+const loadError = ref('');
 async function load(f: File) {
-  bytes.value = new Uint8Array(await f.arrayBuffer());
+  loadError.value = '';
+  try {
+    bytes.value = new Uint8Array(await f.arrayBuffer());
+  } catch {
+    loadError.value = `Couldn't read "${f.name}". Folders can't be sent; zip them first.`;
+    return;
+  }
   file.value = f;
 }
 
 // Drag and drop: the whole page is the drop target, so a near miss doesn't make the browser open the file instead.
-// Only while no file is being sent; dropping during a transfer is ignored.
+// Dropping while a file is being sent replaces it.
 const dragging = ref(false);
+let dragEnd: ReturnType<typeof setTimeout> | undefined;
+// Array.from: older Safari gives a DOMStringList, which has no .includes
+const hasFiles = (e: DragEvent) => Array.from(e.dataTransfer?.types ?? []).includes('Files');
 const onDragOver = (e: DragEvent) => {
-  if (!e.dataTransfer?.types.includes('Files')) return;
+  // dragenter and dragover both have to be cancelled for the page to accept the drop
+  if (!hasFiles(e)) return;
   e.preventDefault();
-  dragging.value = !file.value;
-};
-const onDragLeave = (e: DragEvent) => {
-  if (!e.relatedTarget) dragging.value = false; // left the window, not just moved between elements
+  e.dataTransfer!.dropEffect = 'copy';
+  dragging.value = true;
+  // dragover repeats every ~50 ms while a file is over the page; when it stops, the drag left or was cancelled.
+  // (dragleave fires on every move between child elements, so it can't be trusted for this.)
+  clearTimeout(dragEnd);
+  dragEnd = setTimeout(() => (dragging.value = false), 200);
 };
 const onDrop = (e: DragEvent) => {
-  if (!e.dataTransfer?.types.includes('Files')) return;
+  if (!hasFiles(e)) return;
   e.preventDefault();
+  clearTimeout(dragEnd);
   dragging.value = false;
-  const f = e.dataTransfer.files[0];
-  if (f && !file.value) load(f);
+  const f = e.dataTransfer!.files[0];
+  if (f) load(f);
 };
+addEventListener('dragenter', onDragOver);
 addEventListener('dragover', onDragOver);
-addEventListener('dragleave', onDragLeave);
 addEventListener('drop', onDrop);
 
 function clear() {
@@ -70,9 +88,11 @@ watch([file, mode], async () => {
   stopListening();
   acked.value = new Set();
   index.value = 0;
-  frames.value = file.value
+  const e = file.value
     ? await encode(bytes.value, file.value.name, file.value.type, mode.value === 'sound' ? SOUND_CHUNK : CHUNK)
-    : [];
+    : { frames: [] };
+  frames.value = e.frames;
+  packed.value = e.packed;
 });
 
 // --- QR loop ---
@@ -86,16 +106,38 @@ function qrSize() {
   return Math.max(160, Math.floor(big.value ? fit : fit * 0.6));
 }
 
+const cell = document.createElement('canvas');
+const GAP = 16; // white space between grid codes, on top of each code's own 2-module margin
+
 function draw() {
   const n = frames.value.length;
-  if (!canvas.value || !n || allAcked.value) return;
-  // next frame the phone hasn't acked (in qr mode nothing is acked, so this is just the next frame)
-  do index.value = (index.value + 1) % n;
-  while (acked.value.has(index.value));
-  QRCode.toCanvas(canvas.value, frames.value[index.value], { errorCorrectionLevel: 'L', margin: 2, width: qrSize() });
+  const c = canvas.value;
+  if (!c || !n || allAcked.value) return;
+  // the next frames the phone hasn't acked (in qr mode nothing is acked, so these are just the next ones), no repeats
+  const shown: number[] = [];
+  const want = Math.min(codes.value, n - acked.value.size);
+  while (shown.length < want) {
+    index.value = (index.value + 1) % n;
+    if (!acked.value.has(index.value) && !shown.includes(index.value)) shown.push(index.value);
+  }
+  const size = qrSize();
+  if (codes.value === 1) {
+    QRCode.toCanvas(c, frames.value[shown[0]], { errorCorrectionLevel: 'L', margin: 2, width: size });
+    return;
+  }
+  const w = Math.floor((size - GAP) / 2);
+  c.width = c.height = size;
+  c.style.width = c.style.height = size + 'px';
+  const g = c.getContext('2d')!;
+  g.fillStyle = '#fff';
+  g.fillRect(0, 0, size, size);
+  shown.forEach((k, i) => {
+    QRCode.toCanvas(cell, frames.value[k], { errorCorrectionLevel: 'L', margin: 2, width: w });
+    g.drawImage(cell, (i % 2) * (w + GAP), Math.floor(i / 2) * (w + GAP), w, w);
+  });
 }
 
-watch([frames, fps, big, mode], () => {
+watch([frames, fps, big, mode, codes], () => {
   clearInterval(timer);
   if (frames.value.length && mode.value !== 'sound') timer = setInterval(draw, 1000 / fps.value);
 });
@@ -196,9 +238,10 @@ function stopListening() {
 }
 
 onUnmounted(() => {
+  removeEventListener('dragenter', onDragOver);
   removeEventListener('dragover', onDragOver);
-  removeEventListener('dragleave', onDragLeave);
   removeEventListener('drop', onDrop);
+  clearTimeout(dragEnd);
   clearInterval(timer);
   stopSound();
   stopListening();
@@ -208,11 +251,21 @@ onUnmounted(() => {
 const kb = (n: number) => (n < 1024 ? `${Math.round(n)} B` : (n / 1024).toFixed(1) + ' KB');
 const duration = (s: number) => (s < 90 ? `${Math.ceil(s)} s` : `${Math.round(s / 60)} min`);
 const loopSec = () =>
-  mode.value !== 'sound' ? (frames.value.length - acked.value.size) / fps.value : frames.value.length * ((burstSec.value || 3.8) + GAP_MS / 1000);
+  mode.value !== 'sound' ? (frames.value.length - acked.value.size) / fps.value / codes.value : frames.value.length * ((burstSec.value || 3.8) + GAP_MS / 1000);
 const tab = (on: boolean) => `rounded-md px-3 py-1.5 ${on ? 'bg-zinc-200 text-zinc-900' : 'bg-zinc-800 hover:bg-zinc-700'}`;
 </script>
 
 <template>
+  <!-- shown while a file is dragged over the page; pointer-events-none so it never swallows the drop -->
+  <div
+    v-if="dragging"
+    class="pointer-events-none fixed inset-0 z-50 flex items-center justify-center bg-zinc-950/80 p-6"
+  >
+    <div class="rounded-2xl border-2 border-dashed border-emerald-400 px-10 py-16 text-center text-lg text-emerald-200">
+      {{ file ? 'Drop to send this file instead' : 'Drop the file to send it' }}
+    </div>
+  </div>
+
   <section v-if="!file" class="space-y-4">
     <h1 class="text-2xl font-semibold">Send a file</h1>
     <p class="text-zinc-400">
@@ -224,16 +277,20 @@ const tab = (on: boolean) => `rounded-md px-3 py-1.5 ${on ? 'bg-zinc-200 text-zi
       :class="dragging ? 'border-emerald-400 bg-emerald-950/40 text-emerald-200' : 'border-zinc-700'"
     >
       <span class="text-lg">{{ dragging ? 'Drop it here' : 'Choose a file or drop it here' }}</span>
-      <span class="text-center text-sm">QR: best under a few hundred KB (5–10 KB/s) · Sound: tiny files only (~9 B/s)</span>
+      <span class="text-center text-sm">QR: best under a few hundred KB (5–20 KB/s) · Sound: tiny files only (~9 B/s)</span>
       <input type="file" class="sr-only" @change="pick" />
     </label>
+    <p v-if="loadError" class="text-red-400">{{ loadError }}</p>
   </section>
 
   <section v-else class="flex flex-col items-center gap-4">
     <div class="w-full text-sm text-zinc-400">
       <div class="flex flex-col gap-x-4 sm:flex-row sm:justify-between">
         <span class="min-w-0 truncate text-zinc-200">{{ file.name }}</span>
-        <span>{{ kb(file.size) }} · {{ frames.length }} frames · ~{{ duration(loopSec()) }} per loop</span>
+        <span
+          >{{ kb(file.size) }}<template v-if="packed"> (zipped to {{ kb(packed) }})</template> · {{ frames.length }} frames ·
+          ~{{ duration(loopSec()) }} per loop</span
+        >
       </div>
       <p v-if="mode === 'qr' && file.size > WARN_BYTES" class="mt-2 text-amber-400">
         This file is large. A transfer may take several minutes.
@@ -279,6 +336,14 @@ const tab = (on: boolean) => `rounded-md px-3 py-1.5 ${on ? 'bg-zinc-200 text-zi
       </p>
       <div class="flex w-full flex-wrap items-center justify-center gap-4 text-sm text-zinc-400">
         <span>Frame {{ index + 1 }} / {{ frames.length }}</span>
+        <button
+          v-if="frames.length > 1"
+          class="rounded-md bg-zinc-800 px-3 py-1.5 hover:bg-zinc-700"
+          title="Several codes at once are faster; one big code is easier for an old phone to read"
+          @click="codes = codes === 1 ? 4 : 1"
+        >
+          {{ codes === 1 ? '4 codes at once' : '1 code at a time' }}
+        </button>
         <label class="flex items-center gap-2">
           Speed
           <input v-model.number="fps" type="range" min="2" max="20" class="accent-zinc-300" />

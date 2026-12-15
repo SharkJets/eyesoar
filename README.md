@@ -19,12 +19,16 @@ SHA-256 checksum and saves it.
 ## Features
 
 - **Three transfer modes**
-  - **QR codes** (5–10 KB/s): the sender loops the file as QR codes; the phone reads them in any order, and anything it
+  - **QR codes** (5–20 KB/s): the sender loops the file as QR codes, four at a time in a 2×2 grid on screens at least
+    700 px tall and wide (one big code on smaller ones, or with the "1 code at a time" button for older phones); the phone
+    reads every code in view, in any order, and anything it
     misses comes round again on the next loop.
   - **Sound** (~9 B/s): the sender plays the file as short beeps ([ggwave](https://github.com/ggerganov/ggwave)) and the
     phone listens. Slow, so for notes, links and passwords, but it needs no camera.
   - **Two-way**: QR codes one way, beeps the other. The phone beeps back which chunks it already has and the sender stops
     showing them, so the long tail at the end of a transfer goes away.
+- **Compression**: text, documents and anything else that shrinks by at least 10% is gzipped in the browser before
+  sending (a 83 KB CSV went as 28 KB). Photos, video and zips are sent as they are.
 - **Word codes**: when 8 or fewer chunks are missing, the phone shows them as words, like `coyote-blue-angus`. Type the
   code (full words or just the first three letters) into the sender and it sends only those chunks. Works in every mode.
 - **Checked and saved automatically**: the phone verifies the size and SHA-256 of the rebuilt file, then starts the
@@ -42,8 +46,12 @@ SHA-256 checksum and saves it.
 The file is prefixed with its details and split into equal chunks:
 
 ```
-[ meta length: u16 ][ meta JSON {name, type, size, sha} ][ file bytes ]
+[ meta length: u16 ][ meta JSON {name, type, size, sha, z?} ][ body ]
 ```
+
+The body is the file gzipped (with the browser's built-in `CompressionStream`) when that saves at least 10%, and `z` is
+its length; otherwise the body is the file as it is. `size` and `sha` are always those of the original file, and the
+receiver refuses to unzip past `size`, so a small malicious body can't expand into gigabytes.
 
 Putting the details inside the stream keeps every frame the same size, whatever the chunk size (600 bytes for QR codes,
 84 for sound, because one ggwave burst carries at most 140 characters).

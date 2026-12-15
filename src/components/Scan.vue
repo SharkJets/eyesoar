@@ -300,7 +300,11 @@ onUnmounted(() => {
           <div class="truncate text-zinc-200">{{ rx.meta?.name ?? 'Waiting for file name…' }}</div>
           <div class="flex flex-wrap justify-between gap-x-3">
             <!-- size is exact once the meta frame arrives; until then estimate from the chunk count -->
-            <span>{{ kb(bytes) }} / {{ rx.meta ? kb(rx.meta.size) : '~' + kb(rx.approxSize) }}</span>
+            <!-- a gzipped file counts zipped bytes against the zipped size, and names the real size -->
+            <span
+              >{{ kb(bytes) }} / {{ rx.meta ? kb(rx.meta.z ?? rx.meta.size) : '~' + kb(rx.approxSize) }}
+              <template v-if="rx.meta?.z">zipped ({{ kb(rx.meta.size) }} file)</template></span
+            >
             <span>{{ got }} / {{ total }} chunks · {{ rate(speed) }}</span>
           </div>
         </div>

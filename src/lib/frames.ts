@@ -1,11 +1,14 @@
 // Frame text: ES1|<file id>|<chunk index>|<chunk count>|<base64 chunk>
-// The chunks split one stream: [meta length: u16][meta JSON {name, type, size, sha}][file bytes].
+// The chunks split one stream: [meta length: u16][meta JSON {name, type, size, sha, z?}][body].
+// The body is the file, gzipped when that makes it at least 10% smaller (meta.z = gzipped length);
+// size and sha are always of the original file.
 // Putting the meta in the stream keeps every frame the same size, whatever the chunk size
 // (QR codes take 600-byte chunks; sound bursts top out at 140 characters).
 export const MAGIC = 'ES1';
 export const CHUNK = 600; // bytes per QR frame, keeps the QR code around version 20 (ECC L)
 
-export type Meta = { name: string; type: string; size: number; sha: string };
+export type Meta = { name: string; type: string; size: number; sha: string; z?: number };
+export type Encoded = { frames: string[]; /** gzipped body length, when compressed */ packed?: number };
 
 const toB64 = (b: Uint8Array) => {
   let s = '';
@@ -29,15 +32,45 @@ const concat = (parts: Uint8Array[]) => {
   return out;
 };
 
-export async function encode(file: Uint8Array, name: string, type: string, chunk = CHUNK): Promise<string[]> {
+// Native gzip (CompressionStream: Chrome 80+, Safari 16.4+, Firefox 113+, Node 18+).
+async function gzip(bytes: Uint8Array): Promise<Uint8Array | null> {
+  if (typeof CompressionStream === 'undefined') return null;
+  return new Uint8Array(await new Response(new Blob([bytes]).stream().pipeThrough(new CompressionStream('gzip'))).arrayBuffer());
+}
+
+/** Gunzip, refusing to produce more than `limit` bytes (a tiny malicious body could expand to gigabytes). */
+async function gunzip(bytes: Uint8Array, limit: number): Promise<Uint8Array> {
+  if (typeof DecompressionStream === 'undefined') throw new Error("This browser can't unzip the file");
+  const reader = new Blob([bytes]).stream().pipeThrough(new DecompressionStream('gzip')).getReader();
+  const parts: Uint8Array[] = [];
+  let total = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.length;
+      if (total > limit) throw new Error('too big');
+      parts.push(value);
+    }
+  } catch {
+    reader.cancel().catch(() => {});
+    throw new Error('Checksum mismatch');
+  }
+  return concat(parts);
+}
+
+export async function encode(file: Uint8Array, name: string, type: string, chunk = CHUNK): Promise<Encoded> {
   const sha = await sha256(file);
-  const meta = new TextEncoder().encode(JSON.stringify({ name, type, size: file.length, sha } satisfies Meta));
+  const zipped = await gzip(file);
+  const packed = zipped && zipped.length < file.length * 0.9 ? zipped.length : undefined; // photos, zips, video: no gain
+  const meta = new TextEncoder().encode(JSON.stringify({ name, type, size: file.length, sha, z: packed } satisfies Meta));
   const head = new Uint8Array(2);
   new DataView(head.buffer).setUint16(0, meta.length);
-  const stream = concat([head, meta, file]);
+  const stream = concat([head, meta, packed ? zipped! : file]);
   const id = sha.slice(0, 8);
   const n = Math.ceil(stream.length / chunk);
-  return Array.from({ length: n }, (_, i) => `${MAGIC}|${id}|${i}|${n}|${toB64(stream.subarray(i * chunk, (i + 1) * chunk))}`);
+  const frames = Array.from({ length: n }, (_, i) => `${MAGIC}|${id}|${i}|${n}|${toB64(stream.subarray(i * chunk, (i + 1) * chunk))}`);
+  return { frames, packed };
 }
 
 // Acks (two-way mode): the receiver beeps back EA1|<file id>|<start>|<base64 bitmap>.
@@ -99,7 +132,8 @@ export class Receiver {
     if (head.length < 2 + len) return;
     try {
       const meta = JSON.parse(new TextDecoder().decode(head.subarray(2, 2 + len)));
-      if (typeof meta.name === 'string' && typeof meta.sha === 'string' && Number.isInteger(meta.size)) {
+      const ok = typeof meta.name === 'string' && typeof meta.sha === 'string' && Number.isInteger(meta.size);
+      if (ok && (meta.z === undefined || Number.isInteger(meta.z))) {
         this.#meta = meta;
         this.headLen = 2 + len;
       }
@@ -129,13 +163,17 @@ export class Receiver {
     return `${ACK_MAGIC}|${this.id}|${start}|${toB64(bits)}`;
   }
 
-  /** Rebuild the file and check its size and SHA-256. Throws if they don't match. */
+  /** Rebuild the file (unzipping if it was sent gzipped) and check its size and SHA-256. Throws if they don't match. */
   async file(): Promise<File> {
     const meta = this.meta;
     if (!meta) throw new Error('Missing file details');
     const stream = concat(Array.from({ length: this.n }, (_, k) => this.chunks.get(k)!));
     const len = new DataView(stream.buffer).getUint16(0);
-    const bytes = stream.slice(2 + len);
+    let bytes = stream.slice(2 + len);
+    if (meta.z !== undefined) {
+      if (bytes.length !== meta.z) throw new Error('Checksum mismatch');
+      bytes = await gunzip(bytes, meta.size);
+    }
     if (bytes.length !== meta.size || (await sha256(bytes)) !== meta.sha) throw new Error('Checksum mismatch');
     return new File([bytes], meta.name, { type: meta.type || 'application/octet-stream' });
   }

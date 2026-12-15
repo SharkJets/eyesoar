@@ -6,7 +6,8 @@
     "dev": "astro dev --host",
     "build": "astro build",
     "preview": "astro preview --host",
-    "check": "node scripts/check.ts"
+    "check": "node scripts/check.ts",
+    "benchmark": "node scripts/benchmark.ts"
   },
   "dependencies": {
     "@astrojs/vue": "^7.1.7",

@@ -2,7 +2,8 @@
 // Then the same through sound: frames -> ggwave audio -> decoder -> file.
 import { randomBytes } from 'node:crypto';
 import assert from 'node:assert/strict';
-import { encode, Receiver, CHUNK, readAck } from '../src/lib/frames.ts';
+import { encode, Receiver, CHUNK, readAck, toB45, fromB45 } from '../src/lib/frames.ts';
+import QRCode from 'qrcode';
 import { SOUND_CHUNK, soundTx, soundRx } from '../src/lib/sound.ts';
 import { missingCode, readCode, MAX_CODE_MISSING } from '../src/lib/words.ts';
 
@@ -11,7 +12,7 @@ const longName = 'a|b ' + 'x'.repeat(150) + '.bin'; // pipes and a long name mus
 for (const chunk of [CHUNK, SOUND_CHUNK]) {
   for (const size of [0, 1, 600, 5000]) {
     const bytes = crypto.getRandomValues(new Uint8Array(size));
-    const { frames } = await encode(bytes, longName, 'application/x-test', chunk);
+    const { frames } = await encode(bytes, longName, 'application/x-test', chunk, chunk === CHUNK);
     if (chunk === SOUND_CHUNK) assert.ok(frames.every((f) => f.length <= 140), 'sound frames fit one ggwave burst');
 
     const stranger = new Receiver();
@@ -30,10 +31,38 @@ for (const chunk of [CHUNK, SOUND_CHUNK]) {
 }
 
 {
+  // Base45 (RFC 9285 examples), every byte value, odd lengths; junk is refused.
+  assert.equal(toB45(new TextEncoder().encode('AB')), 'BB8');
+  assert.equal(toB45(new TextEncoder().encode('Hello!!')), '%69 VD92EX0');
+  const all = Uint8Array.from({ length: 513 }, (_, k) => (k * 151) & 255);
+  for (const len of [0, 1, 2, 3, 512, 513]) assert.deepEqual(fromB45(toB45(all.subarray(0, len))), all.subarray(0, len));
+  assert.deepEqual(fromB45(toB45(new Uint8Array([255, 255]))), new Uint8Array([255, 255]));
+  for (const bad of ['A', 'GGW', 'abc', 'ZZ']) assert.throws(() => fromB45(bad), /base45/, bad);
+
+  // A full QR frame, with a big frame number, stays a version 20 code in alphanumeric mode.
+  const { frames, extra } = await encode(randomBytes(CHUNK * 3), 'q', '');
+  for (const f of [frames[0], extra(123456)]) {
+    const q = QRCode.create(f, { errorCorrectionLevel: 'L' });
+    assert.ok(q.version <= 20, `QR version ${q.version}`);
+    assert.deepEqual(q.segments.map((x: { mode: { id: string } }) => x.mode.id), ['Alphanumeric']);
+  }
+  // Old (Base64) frames are still read.
+  const old = await encode(randomBytes(3000), 'old.bin', '', 600, false);
+  const ro = new Receiver();
+  for (const f of old.frames) ro.add(f);
+  assert.ok(ro.done);
+}
+
+{
   // Fountain: miss some plain chunks (or all of them), then mixed frames fill the gaps; count how many it took.
-  const trial = async (size: number, chunk: number, keep: number, seed: number) => {
+  // block: chunks per mixing block (small ones split these test files into several blocks, the last one short).
+  // es2: rewrite the frames into the old ES2 form (whole-file mixing), which receivers still read.
+  const trial = async (size: number, chunk: number, keep: number, seed: number, block?: number, es2 = false) => {
     const bytes = randomBytes(size);
-    const { frames, extra } = await encode(bytes, 'f.bin', '', chunk);
+    const enc = await encode(bytes, 'f.bin', '', chunk, chunk === CHUNK, block);
+    const toEs2 = (f: string) => f.replace(/^ES3:(\w+):(\d+):(\d+):\d+:/, 'ES2:$1:$2:$3:');
+    const frames = es2 ? enc.frames.map(toEs2) : enc.frames;
+    const extra = es2 ? (i: number) => toEs2(enc.extra(i)) : enc.extra;
     const n = frames.length;
     const r = new Receiver();
     let rnd = seed;
@@ -52,15 +81,26 @@ for (const chunk of [CHUNK, SOUND_CHUNK]) {
     return { n, missing, mixed };
   };
   const worst: string[] = [];
-  for (const [size, chunk, keep] of [[1200, CHUNK, 0.5], [40_000, CHUNK, 0.7], [40_000, CHUNK, 0.95], [40_000, CHUNK, 0], [3000, SOUND_CHUNK, 0.6]] as const) {
+  const cases: [number, number, number, number?, boolean?][] = [
+    [1200, CHUNK, 0.5],
+    [40_000, CHUNK, 0.7],
+    [40_000, CHUNK, 0.95],
+    [40_000, CHUNK, 0],
+    [3000, SOUND_CHUNK, 0.6],
+    [40_000, CHUNK, 0.7, 16], // 4 blocks, the last of 3 chunks
+    [40_000, CHUNK, 0, 16],
+    [40_000, CHUNK, 0.5, 1], // blocks of one chunk: mixed frames are plain chunks again
+    [40_000, CHUNK, 0.7, 999_999, true], // old ES2 frames, whole-file mixing
+  ];
+  for (const [size, chunk, keep, block, es2] of cases) {
     let extraSum = 0, missSum = 0, n = 0;
     for (let seed = 1; seed <= 20; seed++) {
-      const t = await trial(size, chunk, keep, seed);
+      const t = await trial(size, chunk, keep, seed, block, es2);
       extraSum += t.mixed - t.missing;
       missSum += t.missing;
       n = t.n;
     }
-    worst.push(`n ${n} keep ${keep}: ${(missSum / 20).toFixed(1)} missed, ${(extraSum / 20).toFixed(1)} extra mixed frames caught`);
+    worst.push(`n ${n} keep ${keep}${block ? ` block ${block}` : ''}${es2 ? ' ES2' : ''}: ${(missSum / 20).toFixed(1)} missed, ${(extraSum / 20).toFixed(1)} extra mixed frames caught`);
   }
   console.log('fountain ok:\n  ' + worst.join('\n  '));
 
@@ -140,7 +180,7 @@ for (const chunk of [CHUNK, SOUND_CHUNK]) {
 {
   const rate = 48000;
   const bytes = new TextEncoder().encode('hello over sound '.repeat(8));
-  const { frames } = await encode(bytes, 'hi.txt', 'text/plain', SOUND_CHUNK);
+  const { frames } = await encode(bytes, 'hi.txt', 'text/plain', SOUND_CHUNK, false);
   const tx = await soundTx(rate);
   const rx = await soundRx(rate);
   const r = new Receiver();

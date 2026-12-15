@@ -15,15 +15,33 @@ const bytes = shallowRef<Uint8Array>(new Uint8Array());
 const mode = ref<'qr' | 'sound' | 'duplex'>('qr');
 const frames = ref<string[]>([]);
 let extra: (i: number) => string = () => '';
-const index = ref(-1); // last frame sent; n and up are mixed (fountain) frames
-const fps = ref(8);
+let order: number[] = []; // plain chunks in sending order (encode: interleaved across blocks)
+let fileId = '';
+const index = ref(-1); // last frame planned; n and up are mixed (fountain) frames
+const shown = ref(-1); // last frame on screen
+const fps = ref(8); // updates a second wanted; the screen's refresh rate decides what's possible (see hold)
 const big = ref(true);
 const packed = ref<number>(); // gzipped size, when the file compresses
-// QR codes shown at once: 1, or a 2×2 grid (the scanner reads every code in a camera frame).
-// 4 by default when each code can still be big enough to read (~3 px a module); see draw().
-const codes = ref<1 | 4>(Math.min(innerWidth, innerHeight) >= 700 ? 4 : 1);
+// QR codes shown at once, as columns × rows (the scanner reads every code in a camera frame).
+// 2×2 by default when each code can still be big enough to read (~3 px a module), one code on small screens.
+const cols = ref(Math.min(innerWidth, innerHeight) >= 700 ? 2 : 1);
+const rows = ref(cols.value);
+const perScreen = computed(() => cols.value * rows.value);
+const GRIDS = [[1, 1], [2, 2], [3, 2], [4, 2], [3, 3]] as const;
+// Starting points for testing on a real phone (plan.md). Wide grids need the phone held sideways.
+const PRESETS = [
+  { name: 'Compatibility', grid: [1, 1], fps: 8 },
+  { name: 'Standard', grid: [2, 2], fps: 12 },
+  { name: 'Fast', grid: [3, 2], fps: 15 },
+  { name: 'Performance', grid: [4, 2], fps: 20 },
+  { name: 'Experimental', grid: [4, 2], fps: 30 },
+] as const;
+function preset(p: (typeof PRESETS)[number]) {
+  [cols.value, rows.value] = p.grid;
+  fps.value = p.fps;
+}
 const canvas = ref<HTMLCanvasElement | null>(null);
-let timer: ReturnType<typeof setInterval> | undefined;
+const stage = ref<HTMLElement | null>(null);
 
 async function pick(e: Event) {
   const f = (e.target as HTMLInputElement).files?.[0];
@@ -83,15 +101,17 @@ watch(file, (f) => {
   if (about) about.hidden = !!f;
 });
 
-// Re-split the file whenever it or the mode changes: QR frames carry 600-byte chunks, sound bursts 84.
+// Re-split the file whenever it or the mode changes: QR frames carry 800-byte chunks, sound bursts 84.
 watch([file, mode], async () => {
   stopSound();
   stopListening();
   acked.value = new Set();
   index.value = -1;
   const e = file.value
-    ? await encode(bytes.value, file.value.name, file.value.type, mode.value === 'sound' ? SOUND_CHUNK : CHUNK)
-    : { frames: [] };
+    ? await encode(bytes.value, file.value.name, file.value.type, ...(mode.value === 'sound' ? [SOUND_CHUNK, false] as const : [CHUNK, true] as const))
+    : { id: '', frames: [], order: [] };
+  fileId = e.id;
+  order = e.order;
   frames.value = e.frames;
   extra = 'extra' in e ? e.extra : () => '';
   packed.value = e.packed;
@@ -99,13 +119,15 @@ watch([file, mode], async () => {
 
 // --- QR loop ---
 
-// Fit the QR code in the viewport: page padding on the sides, header + info + controls above and below.
-function qrSize() {
-  // everything that isn't the QR code: header, page padding, and the section around the canvas (measured, since controls wrap)
+// Room for the codes: the viewport minus the header, page padding and the controls around the canvas (measured,
+// since controls wrap); capped at 720 px except in fullscreen, which gets the whole screen.
+function room(): [number, number] {
+  if (full.value) return [innerWidth, innerHeight];
   const c = canvas.value!;
   const others = (document.querySelector('header')?.offsetHeight ?? 0) + 32 + (c.closest('section')!.offsetHeight - c.offsetHeight);
-  const fit = Math.min(document.documentElement.clientWidth - 32, innerHeight - others - 8, 720);
-  return Math.max(160, Math.floor(big.value ? fit : fit * 0.6));
+  const k = big.value ? 1 : 0.6;
+  const cap = 720 * Math.max(cols.value, rows.value);
+  return [Math.min(document.documentElement.clientWidth - 32, cap) * k, Math.min(innerHeight - others - 8, 720) * k];
 }
 
 // What to send next. One pass of the plain chunks, then endless mixed frames: each fills a gap on the phone,
@@ -120,8 +142,50 @@ function next(): number {
   return index.value;
 }
 const frameLabel = (what: string) =>
-  index.value < frames.value.length ? `${what} ${index.value + 1} / ${frames.value.length}` : `Mixed ${what.toLowerCase()} ${index.value - frames.value.length + 1}`;
-const frameText = (i: number) => (i < frames.value.length ? frames.value[i] : extra(i));
+  shown.value < frames.value.length ? `${what} ${shown.value + 1} / ${frames.value.length}` : `Mixed ${what.toLowerCase()} ${shown.value - frames.value.length + 1}`;
+// Steps (index, queue, shown) count through the first pass, then the mixed frames; once acks are in, a step is the
+// chunk itself. (Changes to acks replan, so a step never changes meaning while queued.)
+const frameText = (s: number) => {
+  const i = !acked.value.size && s < order.length ? order[s] : s;
+  return i < frames.value.length ? frames.value[i] : extra(i);
+};
+
+// Codes are built ahead of time by two workers (src/lib/qr.worker.ts): `queue` is the frames planned next, `ready`
+// their module matrices as they come back. A frame due before its matrix is ready is built here instead.
+type Matrix = { size: number; data: Uint8Array };
+const builders = Array.from({ length: 2 }, () => new Worker(new URL('../lib/qr.worker.ts', import.meta.url), { type: 'module' }));
+let queue: number[] = [];
+const ready = new Map<number, Matrix>();
+const asked = new Set<number>();
+let builtHere = 0; // frames the workers didn't have ready in time
+const late = ref(0); // ...in the last second (the first frames after a start or a settings change are expected)
+let turn = 0;
+for (const w of builders)
+  w.onmessage = (e: MessageEvent<({ i: number } & Matrix)[]>) => {
+    for (const m of e.data) if (asked.has(m.i)) ready.set(m.i, m);
+  };
+function plan() {
+  // keep about half a second of frames planned and asked for
+  const ahead = Math.max(8, Math.ceil(perScreen.value * fps.value * 0.5));
+  const batch: { i: number; text: string }[] = [];
+  while (queue.length < ahead && frames.value.length) {
+    const i = next();
+    queue.push(i);
+    if (!asked.has(i)) {
+      asked.add(i);
+      batch.push({ i, text: frameText(i) });
+    }
+    if (frames.value.length < 2) break; // a one-frame file: nothing more to plan
+  }
+  if (batch.length) builders[turn++ % builders.length].postMessage(batch);
+}
+/** Forget the plan (the file, or what the phone is missing, changed): carry on from the frame on screen. */
+function replan() {
+  index.value = shown.value;
+  queue = [];
+  ready.clear();
+  asked.clear();
+}
 
 const cell = document.createElement('canvas');
 const GAP = 16; // white space between grid codes, on top of each code's own 2-module margin
@@ -131,29 +195,103 @@ function draw() {
   const c = canvas.value;
   if (!c || !n || allAcked.value) return;
   // the next few frames (no repeats: fewer when fewer chunks are left to send)
-  const want = Math.min(codes.value, acked.value.size ? n - acked.value.size : n < 2 ? 1 : codes.value);
-  const shown = Array.from({ length: want }, next);
-  const size = qrSize();
-  if (codes.value === 1) {
-    QRCode.toCanvas(c, frameText(shown[0]), { errorCorrectionLevel: 'L', margin: 2, width: size });
-    return;
-  }
-  const w = Math.floor((size - GAP) / 2);
-  c.width = c.height = size;
-  c.style.width = c.style.height = size + 'px';
+  const want = Math.min(perScreen.value, acked.value.size ? n - acked.value.size : n < 2 ? 1 : perScreen.value);
+  if (queue.length < want) plan();
+  const ids = queue.splice(0, want);
+  if (!ids.length) return;
+  shown.value = ids[ids.length - 1];
+  // Canvas in device pixels, so codes are drawn at the screen's full resolution.
+  const dpr = devicePixelRatio || 1;
+  const [w, h] = room();
+  const slot = Math.floor(Math.min((w - (cols.value - 1) * GAP) / cols.value, (h - (rows.value - 1) * GAP) / rows.value)) * dpr;
+  const gap = GAP * dpr;
+  c.width = cols.value * slot + (cols.value - 1) * gap;
+  c.height = rows.value * slot + (rows.value - 1) * gap;
+  c.style.width = c.width / dpr + 'px';
+  c.style.height = c.height / dpr + 'px';
   const g = c.getContext('2d')!;
+  g.imageSmoothingEnabled = false;
   g.fillStyle = '#fff';
-  g.fillRect(0, 0, size, size);
-  shown.forEach((k, i) => {
-    QRCode.toCanvas(cell, frameText(k), { errorCorrectionLevel: 'L', margin: 2, width: w });
-    g.drawImage(cell, (i % 2) * (w + GAP), Math.floor(i / 2) * (w + GAP), w, w);
+  g.fillRect(0, 0, c.width, c.height);
+  ids.forEach((i, k) => {
+    let m = ready.get(i);
+    if (!m) {
+      const q = QRCode.create(frameText(i), { errorCorrectionLevel: 'L' }).modules;
+      m = { size: q.size, data: q.data };
+      builtHere++;
+    }
+    ready.delete(i);
+    asked.delete(i);
+    const side = m.size + 4; // 2-module margin each side
+    const img = new ImageData(side, side);
+    img.data.fill(255);
+    for (let y = 0; y < m.size; y++)
+      for (let x = 0; x < m.size; x++)
+        if (m.data[y * m.size + x]) {
+          const o = ((y + 2) * side + x + 2) * 4;
+          img.data[o] = img.data[o + 1] = img.data[o + 2] = 0;
+        }
+    cell.width = cell.height = side;
+    cell.getContext('2d')!.putImageData(img, 0, 0);
+    // Fill the slot, nearest-neighbour: some modules a pixel wider than others, which decoders don't mind. Snapping to
+    // whole pixels per module shrank codes by up to a sixth, and size in the camera image matters more.
+    const x = (k % cols.value) * (slot + gap);
+    const y = Math.floor(k / cols.value) * (slot + gap);
+    g.drawImage(cell, x, y, slot, slot);
   });
+  plan();
 }
 
-watch([frames, fps, big, mode, codes], () => {
-  clearInterval(timer);
-  if (frames.value.length && mode.value !== 'sound') timer = setInterval(draw, 1000 / fps.value);
+// Display timing: each update stays up for a whole number of screen refreshes (`hold`), so every update is on
+// screen equally long. (A timer let some show for one refresh and others for three, and the short ones got missed.)
+const hz = ref(60); // this screen's refresh rate, measured
+const hold = computed(() => Math.max(1, Math.round(hz.value / fps.value)));
+const achieved = ref(0); // updates actually drawn in the last second
+let raf = 0;
+let since = 0;
+let gaps: number[] = [];
+let lastT = 0;
+let draws = 0;
+let drawsAt = 0;
+function frameLoop(t: number) {
+  raf = requestAnimationFrame(frameLoop);
+  if (lastT) {
+    gaps.push(t - lastT);
+    if (gaps.length === 30) {
+      const sorted = gaps.sort((a, b) => a - b);
+      hz.value = Math.round(1000 / sorted[15]);
+      gaps = [];
+    }
+  }
+  lastT = t;
+  if (++since >= hold.value) {
+    since = 0;
+    draw();
+    draws++;
+  }
+  if (t - drawsAt >= 1000) {
+    achieved.value = Math.round((draws * 1000) / (t - drawsAt || 1));
+    late.value = builtHere;
+    builtHere = 0;
+    draws = 0;
+    drawsAt = t;
+  }
+}
+watch([frames, mode], () => {
+  cancelAnimationFrame(raf);
+  replan();
+  shown.value = index.value = -1;
+  if (frames.value.length && mode.value !== 'sound') raf = requestAnimationFrame(frameLoop);
 });
+
+// Fullscreen: just the codes, on the whole screen. Esc or a click leaves.
+const full = ref(false);
+const onFullscreen = () => (full.value = document.fullscreenElement === stage.value);
+document.addEventListener('fullscreenchange', onFullscreen);
+function toggleFullscreen() {
+  if (document.fullscreenElement) document.exitFullscreen();
+  else stage.value?.requestFullscreen().catch(() => {});
+}
 
 // --- Sound loop ---
 
@@ -170,7 +308,8 @@ async function playSound() {
   const me = ++run;
   const tx = await soundTx(actx.sampleRate);
   while (playing.value && me === run && frames.value.length) {
-    const wave = tx(frameText(next()));
+    shown.value = next();
+    const wave = tx(frameText(shown.value));
     burstSec.value ||= wave.length / actx.sampleRate;
     const burst = playWave(actx, wave);
     src = burst.src;
@@ -201,7 +340,7 @@ const allAcked = computed(() => mode.value === 'duplex' && !!frames.value.length
 
 async function startListening() {
   listenError.value = '';
-  const [, id, , n] = frames.value[0].split('|');
+  const id = fileId, n = frames.value.length;
   try {
     unlisten = await listen(
       (text) => {
@@ -209,6 +348,7 @@ async function startListening() {
         if (!have) return;
         acksHeard.value++;
         acked.value = new Set([...acked.value, ...have]);
+        replan();
         if (allAcked.value) stopListening();
       },
       (rms) => (level.value = rms),
@@ -225,7 +365,7 @@ async function startListening() {
 const typedCode = ref('');
 const codeError = ref('');
 function applyCode() {
-  const [, id, , n] = frames.value[0].split('|');
+  const id = fileId, n = frames.value.length;
   const missing = readCode(typedCode.value, id, Number(n));
   if (typeof missing === 'string') {
     codeError.value = missing;
@@ -233,7 +373,8 @@ function applyCode() {
   }
   codeError.value = '';
   acked.value = new Set(frames.value.map((_, k) => k).filter((k) => !missing.includes(k)));
-  index.value = (missing[0] ?? 0) - 1;
+  shown.value = (missing[0] ?? 0) - 1;
+  replan();
   typedCode.value = '';
 }
 const remaining = computed(() => frames.value.length - acked.value.size);
@@ -250,7 +391,9 @@ onUnmounted(() => {
   removeEventListener('dragover', onDragOver);
   removeEventListener('drop', onDrop);
   clearTimeout(dragEnd);
-  clearInterval(timer);
+  cancelAnimationFrame(raf);
+  builders.forEach((w) => w.terminate());
+  document.removeEventListener('fullscreenchange', onFullscreen);
   stopSound();
   stopListening();
   actx?.close();
@@ -259,7 +402,7 @@ onUnmounted(() => {
 const kb = (n: number) => (n < 1024 ? `${Math.round(n)} B` : (n / 1024).toFixed(1) + ' KB');
 const duration = (s: number) => (s < 90 ? `${Math.ceil(s)} s` : `${Math.round(s / 60)} min`);
 const loopSec = () =>
-  mode.value !== 'sound' ? (frames.value.length - acked.value.size) / fps.value / codes.value : frames.value.length * ((burstSec.value || 3.8) + GAP_MS / 1000);
+  mode.value !== 'sound' ? (frames.value.length - acked.value.size) / (hz.value / hold.value) / perScreen.value : frames.value.length * ((burstSec.value || 3.8) + GAP_MS / 1000);
 const tab = (on: boolean) => `rounded-md px-3 py-1.5 ${on ? 'bg-zinc-200 text-zinc-900' : 'bg-zinc-800 hover:bg-zinc-700'}`;
 </script>
 
@@ -285,7 +428,7 @@ const tab = (on: boolean) => `rounded-md px-3 py-1.5 ${on ? 'bg-zinc-200 text-zi
       :class="dragging ? 'border-emerald-400 bg-emerald-950/40 text-emerald-200' : 'border-zinc-700'"
     >
       <span class="text-lg">{{ dragging ? 'Drop it here' : 'Choose a file or drop it here' }}</span>
-      <span class="text-center text-sm">QR: best under a few hundred KB (5–20 KB/s) · Sound: tiny files only (~9 B/s)</span>
+      <span class="text-center text-sm">QR: best under a few MB (6–100 KB/s) · Sound: tiny files only (~9 B/s)</span>
       <input type="file" class="sr-only" @change="pick" />
     </label>
     <p v-if="loadError" class="text-red-400">{{ loadError }}</p>
@@ -338,29 +481,53 @@ const tab = (on: boolean) => `rounded-md px-3 py-1.5 ${on ? 'bg-zinc-200 text-zi
         </span>
         <span v-if="listenError" class="w-full text-center text-red-400">{{ listenError }}</span>
       </div>
-      <canvas ref="canvas" class="max-w-full rounded-lg bg-white" />
+      <div
+        ref="stage"
+        class="flex max-w-full items-center justify-center"
+        :class="{ 'bg-white': full }"
+        :title="full ? 'Click or press Esc to leave fullscreen' : ''"
+        @click="full && toggleFullscreen()"
+      >
+        <canvas ref="canvas" class="max-w-full rounded-lg bg-white" />
+      </div>
       <p v-if="acked.size && mode !== 'duplex'" class="text-sm text-amber-300">
         Sending only the {{ remaining }} chunk{{ remaining === 1 ? '' : 's' }} the phone is missing
       </p>
-      <div class="flex w-full flex-wrap items-center justify-center gap-4 text-sm text-zinc-400">
+      <div class="flex w-full flex-wrap items-center justify-center gap-x-4 gap-y-2 text-sm text-zinc-400">
         <span>{{ frameLabel('Frame') }}</span>
-        <button
-          v-if="frames.length > 1"
-          class="rounded-md bg-zinc-800 px-3 py-1.5 hover:bg-zinc-700"
-          title="Several codes at once are faster; one big code is easier for an old phone to read"
-          @click="codes = codes === 1 ? 4 : 1"
-        >
-          {{ codes === 1 ? '4 codes at once' : '1 code at a time' }}
-        </button>
-        <label class="flex items-center gap-2">
+        <label v-if="frames.length > 1" class="flex items-center gap-2" title="Several codes at once are faster; one big code is easier for an old phone to read">
+          Codes
+          <select
+            :value="`${cols}x${rows}`"
+            class="rounded-md bg-zinc-800 px-2 py-1.5"
+            @change="[cols, rows] = ($event.target as HTMLSelectElement).value.split('x').map(Number)"
+          >
+            <option v-for="[c, r] in GRIDS" :key="`${c}x${r}`" :value="`${c}x${r}`">{{ c === 1 ? '1' : `${c}×${r}` }}</option>
+          </select>
+        </label>
+        <label class="flex items-center gap-2" title="Keep it at most half the phone's camera rate (15 for a 30 fps camera)">
           Speed
-          <input v-model.number="fps" type="range" min="2" max="20" class="accent-zinc-300" />
-          {{ fps }} fps
+          <input v-model.number="fps" type="range" min="2" max="30" class="accent-zinc-300" />
+          <span>{{ Math.round(hz / hold) }} fps<template v-if="achieved && achieved < hz / hold - 1"> ({{ achieved }} drawn)</template></span>
         </label>
         <button class="rounded-md bg-zinc-800 px-3 py-1.5 hover:bg-zinc-700" @click="big = !big">
           {{ big ? 'Smaller' : 'Bigger' }}
         </button>
+        <button class="rounded-md bg-zinc-800 px-3 py-1.5 hover:bg-zinc-700" @click="toggleFullscreen">Fullscreen</button>
         <button class="rounded-md bg-zinc-800 px-3 py-1.5 hover:bg-zinc-700" @click="clear">Another file</button>
+      </div>
+      <div v-if="frames.length > 1" class="flex w-full flex-wrap items-center justify-center gap-2 text-xs text-zinc-500">
+        Presets:
+        <button
+          v-for="p in PRESETS"
+          :key="p.name"
+          class="rounded-md px-2 py-1"
+          :class="cols === p.grid[0] && rows === p.grid[1] && fps === p.fps ? 'bg-zinc-200 text-zinc-900' : 'bg-zinc-900 hover:bg-zinc-800'"
+          @click="preset(p)"
+        >
+          {{ p.name }} <span class="opacity-60">{{ p.grid[0] === 1 ? '1' : `${p.grid[0]}×${p.grid[1]}` }} · {{ p.fps }}</span>
+        </button>
+        <span v-if="late > perScreen" class="text-amber-400">· {{ late }} codes a second drawn late: this computer is slow for these settings</span>
       </div>
     </template>
 

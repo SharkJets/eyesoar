@@ -1,17 +1,90 @@
-// Frame text: ES1|<file id>|<chunk index>|<chunk count>|<base64 chunk>
+// Frame text, two forms:
+//   QR codes: ES3:<FILE ID>:<chunk index>:<chunk count>:<block size>:<base45 chunk>. Every character is in the QR
+//     alphanumeric set, 5.5 bits each, so a version 20 code carries 800 bytes instead of 600 as Base64 (which forces
+//     8-bit byte mode). Mixed frames mix chunks within one block (see mixOf).
+//   Sound:    ES1|<file id>|<chunk index>|<chunk count>|<base64 chunk>. A burst is limited in characters, not bits,
+//     and Base64 is fewer characters a byte (4/3 against Base45's 3/2). Mixed frames mix across the whole file.
+// The receiver reads both, and the older ES2:<FILE ID>:<i>:<n>:<base45> (whole-file mixing).
 // The chunks split one stream: [meta length: u16][meta JSON {name, type, size, sha, z?}][body].
 // The body is the file, gzipped when that makes it at least 10% smaller (meta.z = gzipped length);
 // size and sha are always of the original file.
 // Putting the meta in the stream keeps every frame the same size, whatever the chunk size
-// (QR codes take 600-byte chunks; sound bursts top out at 140 characters).
+// (QR codes take 800-byte chunks; sound bursts top out at 140 characters).
 export const MAGIC = 'ES1';
-export const CHUNK = 600; // bytes per QR frame, keeps the QR code around version 20 (ECC L)
+export const MAGIC45 = 'ES3';
+export const CHUNK = 800; // bytes per QR frame: a version 20 code (ECC L), with a 6-digit frame number
+/** Chunks per block for mixed QR frames (~1.6 MB). Bigger blocks waste fewer frames on finished blocks; smaller ones
+ *  are cheaper to solve. Solving cost grows with block size squared, not file size. `pnpm benchmark` compares sizes. */
+export const BLOCK = 2048;
+
+// Base45 (RFC 9285): 2 bytes -> 3 characters, a last odd byte -> 2.
+const B45 = '0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ $%*+-./:';
+export function toB45(b: Uint8Array) {
+  let s = '';
+  for (let k = 0; k < b.length; k += 2) {
+    let x = k + 1 < b.length ? b[k] * 256 + b[k + 1] : b[k];
+    s += B45[x % 45];
+    x = Math.floor(x / 45);
+    s += B45[x % 45];
+    if (k + 1 < b.length) s += B45[Math.floor(x / 45)];
+  }
+  return s;
+}
+export function fromB45(s: string) {
+  if (s.length % 3 === 1) throw new Error('bad base45');
+  const out = new Uint8Array(Math.floor(s.length / 3) * 2 + (s.length % 3 ? 1 : 0));
+  const v = (c: string) => {
+    const x = B45.indexOf(c);
+    if (x < 0) throw new Error('bad base45');
+    return x;
+  };
+  let o = 0;
+  for (let k = 0; k < s.length; k += 3) {
+    if (k + 2 < s.length) {
+      const x = v(s[k]) + v(s[k + 1]) * 45 + v(s[k + 2]) * 2025;
+      if (x > 65535) throw new Error('bad base45');
+      out[o++] = x >> 8;
+      out[o++] = x & 255;
+    } else {
+      const x = v(s[k]) + v(s[k + 1]) * 45;
+      if (x > 255) throw new Error('bad base45');
+      out[o++] = x;
+    }
+  }
+  return out;
+}
+
+/** A frame's header in any form, or null. The payload is decoded later, only if the frame is new.
+ *  block: chunks per mixing block, 0 for whole-file mixing (ES1, ES2). */
+function parseFrame(text: string): { id: string; k: number; n: number; block: number; payload: () => Uint8Array } | null {
+  let m: RegExpMatchArray | null;
+  if ((m = text.match(/^ES3:([0-9A-F]{8}):(\d{1,10}):(\d{1,10}):(\d{1,6}):/))) {
+    const rest = text.slice(m[0].length);
+    return { id: m[1].toLowerCase(), k: Number(m[2]), n: Number(m[3]), block: Number(m[4]), payload: () => fromB45(rest) };
+  }
+  if ((m = text.match(/^ES2:([0-9A-F]{8}):(\d{1,10}):(\d{1,10}):/))) {
+    const rest = text.slice(m[0].length);
+    return { id: m[1].toLowerCase(), k: Number(m[2]), n: Number(m[3]), block: 0, payload: () => fromB45(rest) };
+  }
+  if ((m = text.match(/^ES1\|([0-9a-f]{8})\|(\d{1,10})\|(\d{1,10})\|/))) {
+    const rest = text.slice(m[0].length);
+    return { id: m[1], k: Number(m[2]), n: Number(m[3]), block: 0, payload: () => fromB64(rest) };
+  }
+  return null;
+}
 
 export type Meta = { name: string; type: string; size: number; sha: string; z?: number };
 export type Encoded = {
+  /** Transfer id (8 hex digits: SHA-256 of the file's hash, chunk size and frame form) and chunk count. */
+  id: string;
+  n: number;
   /** The plain chunks, frame 0 to n-1. */
   frames: string[];
-  /** Mixed ("fountain") frame i, for any i >= n: the XOR of a random set of chunks, picked by mixOf(id, i, n). */
+  /** The order to send the plain chunks in: interleaved across blocks (one from each block in turn), so a phone that
+   *  joins late or loses a stretch of frames misses a little of every block, not all of a few (mixed frames cycle
+   *  through every block, and those for blocks the phone already has are wasted). */
+  order: number[];
+  /** Mixed ("fountain") frame i, for any i >= n: the XOR of a random set of chunks, picked by mixOf. */
   extra: (i: number) => string;
   /** gzipped body length, when compressed */
   packed?: number;
@@ -20,12 +93,39 @@ export type Encoded = {
 // Fountain frames. After one pass of the plain chunks, the sender sends endless mixed frames, each the XOR of a random
 // set of chunks. The receiver solves for the chunks it missed (GF(2) elimination, below), so nearly every mixed frame
 // fills a gap whichever chunks were missed, and nothing has to come round again.
+// Blocks: the chunks are split into blocks of `block` chunks, and mixed frame i mixes only within block (i - n) mod
+// (block count), so the sender cycles through the blocks. The receiver solves each block on its own: whole-file mixing
+// made each frame cost (rows held) × (file's chunk count), which on a 25 MB file under loss took minutes.
 // ponytail: at most 256 chunks a mix (128 on average); for big files with few chunks missing, many mixes miss them all (still far
 // shorter than a loop). Raise it, or switch to a degree distribution (LT/RaptorQ), if that tail matters.
 const MAX_MIX = 256;
 
-/** The chunks mixed into frame i (i >= n): the same on both sides, from the file id and i. */
-export function mixOf(id: string, i: number, n: number): number[] {
+// The n chunks split into ceil(n / block) blocks of equal size (the first n % count one chunk bigger), so no short
+// last block finishes early and wastes its turns.
+const split = (n: number, block: number) => {
+  const count = Math.ceil(n / block);
+  return { count, q: Math.floor(n / count), rem: n % count };
+};
+const range = (b: number, n: number, block: number) => {
+  const { q, rem } = split(n, block);
+  return { b, base: b * q + Math.min(b, rem), size: q + (b < rem ? 1 : 0) };
+};
+
+/** Which block mixed frame i (i >= n) belongs to, and that block's first chunk and chunk count. */
+export function blockOf(i: number, n: number, block: number) {
+  return range((i - n) % split(n, block).count, n, block);
+}
+
+/** The block that chunk k is in. */
+function chunkBlock(k: number, n: number, block: number) {
+  const { q, rem } = split(n, block);
+  return range(k < rem * (q + 1) ? Math.floor(k / (q + 1)) : rem + Math.floor((k - rem * (q + 1)) / q), n, block);
+}
+
+/** The chunks mixed into frame i (i >= n), as indices within its block: the same on both sides, from the file id and
+ *  i. block = n mixes across the whole file. */
+export function mixOf(id: string, i: number, n: number, block = n): number[] {
+  const { size } = blockOf(i, n, block);
   let s = (parseInt(id, 16) ^ Math.imul(i, 0x9e3779b9)) >>> 0;
   const rnd = () => {
     // mulberry32
@@ -36,15 +136,23 @@ export function mixOf(id: string, i: number, n: number): number[] {
     return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
   };
   // a random count, 1 to min(n, MAX_MIX): a fixed count can't solve everything (an even count always mixes an even number)
-  const d = 1 + Math.floor(rnd() * Math.min(n, MAX_MIX));
+  const d = 1 + Math.floor(rnd() * Math.min(size, MAX_MIX));
   const cols = new Set<number>();
-  while (cols.size < d) cols.add(Math.floor(rnd() * n));
+  while (cols.size < d) cols.add(Math.floor(rnd() * size));
   return [...cols];
 }
 
-/** a ^= b, over b's length (a shorter b, the last chunk, counts as zero-padded) */
+/** a ^= b, over b's length (a shorter b, the last chunk, counts as zero-padded). 4 bytes at a time when aligned. */
 const xor = (a: Uint8Array, b: Uint8Array) => {
-  for (let k = 0; k < b.length; k++) a[k] ^= b[k];
+  let k = 0;
+  if (!(a.byteOffset & 3) && !(b.byteOffset & 3)) {
+    const n4 = b.length >> 2;
+    const a32 = new Uint32Array(a.buffer, a.byteOffset, n4);
+    const b32 = new Uint32Array(b.buffer, b.byteOffset, n4);
+    for (; k < n4; k++) a32[k] ^= b32[k];
+    k *= 4;
+  }
+  for (; k < b.length; k++) a[k] ^= b[k];
 };
 
 // Column sets as bitsets
@@ -54,6 +162,11 @@ const lowest = (w: Uint32Array) => {
 };
 const only = (w: Uint32Array, c: number) => w.every((x, k) => x === (k === c >> 5 ? (1 << (c & 31)) >>> 0 : 0));
 const has = (w: Uint32Array, c: number) => (w[c >> 5] >>> (c & 31)) & 1;
+const bits = (w: Uint32Array) => {
+  const out: number[] = [];
+  for (let k = 0; k < w.length; k++) for (let x = w[k]; x; x &= x - 1) out.push(k * 32 + 31 - Math.clz32(x & -x));
+  return out;
+};
 
 const toB64 = (b: Uint8Array) => {
   let s = '';
@@ -104,7 +217,8 @@ async function gunzip(bytes: Uint8Array, limit: number): Promise<Uint8Array> {
   return concat(parts);
 }
 
-export async function encode(file: Uint8Array, name: string, type: string, chunk = CHUNK): Promise<Encoded> {
+/** Split a file into frames: QR form (Base45, block mixing) by default, sound form (Base64) with b45 false. */
+export async function encode(file: Uint8Array, name: string, type: string, chunk = CHUNK, b45 = true, block = BLOCK): Promise<Encoded> {
   const sha = await sha256(file);
   const zipped = await gzip(file);
   const packed = zipped && zipped.length < file.length * 0.9 ? zipped.length : undefined; // photos, zips, video: no gain
@@ -112,16 +226,29 @@ export async function encode(file: Uint8Array, name: string, type: string, chunk
   const head = new Uint8Array(2);
   new DataView(head.buffer).setUint16(0, meta.length);
   const stream = concat([head, meta, packed ? zipped! : file]);
-  const id = sha.slice(0, 8);
+  // Transfer id: the file's hash with the chunk size and frame form folded in, so the same file sent with other
+  // settings is a different transfer, which the receiver keeps apart like any other file.
+  const id = (await sha256(new TextEncoder().encode(`${sha}:${chunk}:${b45 ? `${MAGIC45}:${block}` : MAGIC}`))).slice(0, 8);
   const n = Math.ceil(stream.length / chunk);
   const parts = Array.from({ length: n }, (_, i) => stream.subarray(i * chunk, (i + 1) * chunk));
-  const frames = parts.map((p, i) => `${MAGIC}|${id}|${i}|${n}|${toB64(p)}`);
+  const frame = (i: number, p: Uint8Array) =>
+    b45 ? `${MAGIC45}:${id.toUpperCase()}:${i}:${n}:${block}:${toB45(p)}` : `${MAGIC}|${id}|${i}|${n}|${toB64(p)}`;
+  const frames = parts.map((p, i) => frame(i, p));
+  const mixBlock = b45 ? block : n;
+  const order: number[] = [];
+  const { count } = split(n, mixBlock);
+  for (let j = 0; order.length < n; j++)
+    for (let b = 0; b < count; b++) {
+      const r = range(b, n, mixBlock);
+      if (j < r.size) order.push(r.base + j);
+    }
   const extra = (i: number) => {
     const data = new Uint8Array(chunk);
-    for (const c of mixOf(id, i, n)) xor(data, parts[c]);
-    return `${MAGIC}|${id}|${i}|${n}|${toB64(data)}`;
+    const { base } = blockOf(i, n, mixBlock);
+    for (const c of mixOf(id, i, n, mixBlock)) xor(data, parts[base + c]);
+    return frame(i, data);
   };
-  return { frames, extra, packed };
+  return { id, n, frames, order, extra, packed };
 }
 
 // Acks (two-way mode): the receiver beeps back EA1|<file id>|<start>|<base64 bitmap>.
@@ -154,90 +281,157 @@ export class Receiver {
   /** Bytes of the stream before the file starts (length + meta JSON); known once meta is. */
   headLen = 0;
 
-  /** Mixed frames not solved yet, by pivot (their lowest unknown chunk). They hold only unknown chunks. */
-  #rows = new Map<number, { cols: Uint32Array; data: Uint8Array }>();
+  /** Mixed frames not solved yet, per block, by pivot (columns and pivots are chunk indices within the block), kept
+   *  fully reduced: a row holds its pivot, no other row's pivot, and no known chunk. So solving is spread over the
+   *  transfer: each frame costs at most one pass over its block's rows, and a row is solved as soon as it comes down to
+   *  its pivot (a back-substitution saved for the end froze phones for seconds). */
+  #blocks = new Map<number, Map<number, { cols: Uint32Array; data: Uint8Array }>>();
+  #held = 0; // rows in all blocks
+  #block = 0; // chunks per block: from the frames, or n for whole-file mixing
   #used = new Set<number>(); // mixed frames already taken in
   #size = 0; // chunk size, from the first mixed frame
 
+  #chunkBytes = 0; // running totals, so progress doesn't walk every chunk on every frame
+  #maxLen = 0;
+  /** For the speed summary: plain chunks taken from plain frames, and time spent taking frames in. */
+  plain = 0;
+  work = 0;
+
   /** Chunks known plus mixed frames held: the receiver is done when this reaches n. */
   get rank() {
-    return this.chunks.size + this.#rows.size;
+    return this.chunks.size + this.#held;
+  }
+
+  /** Mixed frames taken in (each one either held or used to solve chunks). */
+  get mixed() {
+    return this.#used.size;
   }
 
   /** Bytes received so far, counting held mixed frames as a chunk each. */
   get received() {
-    let b = this.#rows.size * this.#size;
-    for (const c of this.chunks.values()) b += c.length;
-    return b;
+    return this.#chunkBytes + this.#held * this.#size;
+  }
+
+  #put(k: number, data: Uint8Array) {
+    this.chunks.set(k, data);
+    this.#chunkBytes += data.length;
+    this.#maxLen = Math.max(this.#maxLen, data.length);
   }
 
   /** Feed one scanned or heard frame. Returns true if it told the receiver something new. */
   add(text: string): boolean {
-    const [magic, id, i, nStr, payload] = text.split('|');
-    const n = Number(nStr);
-    const k = Number(i);
-    if (magic !== MAGIC || payload === undefined || !Number.isInteger(n) || n < 1 || !/^[0-9a-f]{8}$/.test(id)) return false;
-    if (this.id && (id !== this.id || n !== this.n)) return false; // another file: ignore until reset
-    if (!Number.isInteger(k) || k < 0 || k > 2 ** 31 || this.chunks.has(k) || this.#used.has(k)) return false;
+    const t0 = performance.now();
+    try {
+      return this.#add(text);
+    } finally {
+      this.work += performance.now() - t0;
+    }
+  }
+
+  #add(text: string): boolean {
+    const f = parseFrame(text);
+    if (!f || f.n < 1 || f.k > 2 ** 31) return false;
+    const { id, k, n } = f;
+    const block = f.block || n;
+    if (this.id && (id !== this.id || n !== this.n || block !== this.#block)) return false; // another file: ignore until reset
+    if (block < 1) return false;
+    if (this.chunks.has(k) || this.#used.has(k)) return false; // a repeat: skip decoding the payload
+    if (k >= n && this.done) return false;
     let data: Uint8Array;
     try {
-      data = fromB64(payload);
+      data = f.payload();
     } catch {
-      return false; // bad base64
+      return false; // bad base45 / base64
     }
     if (k >= n && (n < 2 || (this.#size && data.length !== this.#size))) return false;
     this.id = id;
     this.n = n;
+    this.#block = block;
     if (k < n) {
-      this.#learn(k, data);
+      this.plain++;
+      this.#known(k, data);
       return true;
     }
-    if (this.done) return false;
     this.#size = data.length;
     this.#used.add(k);
     const before = this.rank;
-    const cols = new Uint32Array(Math.ceil(n / 32));
-    for (const c of mixOf(id, k, n)) {
-      const known = this.chunks.get(c);
+    const { b, base, size } = blockOf(k, n, block);
+    const cols = new Uint32Array(Math.ceil(size / 32));
+    for (const c of mixOf(id, k, n, block)) {
+      const known = this.chunks.get(base + c);
       if (known) xor(data, known);
       else cols[c >> 5] |= 1 << (c & 31);
     }
-    const solved = this.#reduce(cols, data);
-    if (solved) this.#learn(...solved);
+    this.#insert(b, cols, data);
     return this.rank > before;
   }
 
-  /** Eliminate held rows from a new one. Stores it, or returns [chunk, data] if it comes down to one chunk. */
-  #reduce(cols: Uint32Array, data: Uint8Array): [number, Uint8Array] | undefined {
-    for (;;) {
-      const p = lowest(cols);
-      if (p < 0) return; // nothing new in it
-      const row = this.#rows.get(p);
-      if (!row) {
-        if (only(cols, p)) return [p, data];
-        this.#rows.set(p, { cols, data });
-        return;
-      }
-      for (let w = 0; w < cols.length; w++) cols[w] ^= row.cols[w]; // clears p; only adds chunks after it
+  #rowsOf(b: number) {
+    let rows = this.#blocks.get(b);
+    if (!rows) this.#blocks.set(b, (rows = new Map()));
+    return rows;
+  }
+
+  /** Take in a row of block b's unknown chunks: reduce it by the held rows, then make its pivot vanish from them. */
+  #insert(b: number, cols: Uint32Array, data: Uint8Array) {
+    const rows = this.#rowsOf(b);
+    const { base } = range(b, this.n, this.#block);
+    for (const p of bits(cols)) {
+      const row = rows.get(p);
+      if (!row) continue;
+      for (let w = 0; w < cols.length; w++) cols[w] ^= row.cols[w]; // clears p, adds only chunks no row pivots on
       xor(data, row.data);
+    }
+    const q = lowest(cols);
+    if (q < 0) return; // nothing new in it
+    if (only(cols, q)) return this.#known(base + q, data);
+    const touched: number[] = [];
+    for (const [p, row] of rows) {
+      if (!has(row.cols, q)) continue;
+      for (let w = 0; w < cols.length; w++) row.cols[w] ^= cols[w];
+      xor(row.data, data);
+      touched.push(p);
+    }
+    rows.set(q, { cols, data });
+    this.#held++;
+    for (const p of touched) {
+      const row = rows.get(p)!;
+      if (only(row.cols, p)) {
+        rows.delete(p);
+        this.#held--;
+        this.#put(base + p, row.data); // no other row holds p (it's a pivot), so nothing else to update
+      }
     }
   }
 
-  /** A chunk is known: take it out of every held row, which can solve more, and so on. */
-  #learn(c0: number, d0: Uint8Array) {
-    const queue: [number, Uint8Array][] = [[c0, d0]];
-    while (queue.length) {
-      const [c, data] = queue.pop()!;
-      if (this.chunks.has(c)) continue;
-      this.chunks.set(c, data);
-      for (const [p, row] of [...this.#rows]) {
-        if (!has(row.cols, c)) continue;
-        this.#rows.delete(p);
-        row.cols[c >> 5] &= ~(1 << (c & 31));
-        xor(row.data, data);
-        const solved = this.#reduce(row.cols, row.data);
-        if (solved) queue.push(solved);
+  /** A chunk is known (a plain frame, or solved): take it out of the held rows. */
+  #known(k: number, data: Uint8Array) {
+    if (this.chunks.has(k)) return;
+    this.#put(k, data);
+    const { b, base } = chunkBlock(k, this.n, this.#block);
+    const rows = this.#blocks.get(b);
+    if (!rows) return; // nothing held in this block
+    const c = k - base;
+    const own = rows.get(c);
+    if (own) {
+      rows.delete(c);
+      this.#held--;
+    }
+    for (const [p, row] of [...rows]) {
+      if (!has(row.cols, c)) continue;
+      row.cols[c >> 5] &= ~(1 << (c & 31));
+      xor(row.data, data);
+      if (only(row.cols, p)) {
+        rows.delete(p);
+        this.#held--;
+        this.#put(base + p, row.data);
       }
+    }
+    if (own) {
+      // the row that pivoted on c still ties its other chunks together: keep that as a new row
+      own.cols[c >> 5] &= ~(1 << (c & 31));
+      xor(own.data, data);
+      this.#insert(b, own.cols, own.data);
     }
   }
 
@@ -265,9 +459,7 @@ export class Receiver {
 
   /** Rough total size before the meta arrives: chunk count × largest chunk seen. */
   get approxSize() {
-    let max = 0;
-    for (const c of this.chunks.values()) max = Math.max(max, c.length);
-    return this.n * max;
+    return this.n * Math.max(this.#maxLen, this.#size);
   }
 
   get done() {
